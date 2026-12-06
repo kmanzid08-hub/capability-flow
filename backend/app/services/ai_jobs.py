@@ -72,12 +72,18 @@ class AIJobService:
         self,
         *,
         opportunity_id: uuid.UUID,
+        reuse_analysis_version: int | None = None,
     ) -> EnqueuedAIJob:
         return await self._enqueue(
             job_type=AIJobType.OPPORTUNITY_ANALYSIS,
             entity_id=opportunity_id,
             person_id=None,
             active_key=self.opportunity_key(self.organization_id, opportunity_id),
+            payload=(
+                {"reuse_analysis_version": reuse_analysis_version}
+                if reuse_analysis_version is not None
+                else None
+            ),
         )
 
     async def _enqueue(
@@ -87,6 +93,7 @@ class AIJobService:
         entity_id: uuid.UUID,
         person_id: uuid.UUID | None,
         active_key: str,
+        payload: dict[str, object] | None = None,
     ) -> EnqueuedAIJob:
         existing = await self.repo.active_by_key(active_key)
         if existing is not None:
@@ -107,7 +114,7 @@ class AIJobService:
             active_key=active_key,
             entity_id=entity_id,
             person_id=person_id,
-            payload={},
+            payload=payload or {},
             priority=100,
             max_attempts=self.settings.ai_job_max_attempts,
             available_at=utc_now(),
