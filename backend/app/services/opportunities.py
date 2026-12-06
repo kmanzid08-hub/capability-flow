@@ -753,7 +753,9 @@ class OpportunityService:
                         "Re-analyze instead.",
                     )
                 try:
-                    reused_extraction = ExtractedOpportunity.model_validate(saved.extracted_metadata)
+                    reused_extraction = ExtractedOpportunity.model_validate(
+                        saved.extracted_metadata
+                    )
                 except ValueError as exc:
                     raise HTTPException(
                         status.HTTP_422_UNPROCESSABLE_ENTITY,
