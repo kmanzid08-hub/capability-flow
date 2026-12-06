@@ -709,37 +709,6 @@ class OpportunityService:
         # A previous failed analysis can contain fully verified chunks of this
         # exact tender. Never mix results from a changed document or chunk size.
         previous = await self.repo.latest_analysis(opportunity_id)
-        reused_extraction: ExtractedOpportunity | None = None
-        reused_model: str | None = None
-        if reuse_analysis_version is not None:
-            saved = await self.session.scalar(
-                select(OpportunityAnalysis).where(
-                    OpportunityAnalysis.organization_id == self.organization_id,
-                    OpportunityAnalysis.opportunity_id == opportunity_id,
-                    OpportunityAnalysis.version == reuse_analysis_version,
-                    OpportunityAnalysis.status.in_(
-                        [AnalysisStatus.NEEDS_REVIEW, AnalysisStatus.COMPLETE]
-                    ),
-                )
-            )
-            if (
-                saved is None
-                or saved.source_snapshot != source_text
-                or not isinstance(saved.extracted_metadata, dict)
-            ):
-                raise HTTPException(
-                    status.HTTP_409_CONFLICT,
-                    "Saved requirements are no longer available for this source. Re-analyze instead.",
-                )
-            try:
-                reused_extraction = ExtractedOpportunity.model_validate(saved.extracted_metadata)
-            except ValueError as exc:
-                raise HTTPException(
-                    status.HTTP_409_CONFLICT,
-                    "Saved requirements are incomplete or invalid. Re-analyze instead.",
-                ) from exc
-            reused_model = saved.model_name
-
         version = await self.repo.next_analysis_version(opportunity_id)
         analysis = OpportunityAnalysis(
             organization_id=self.organization_id,
@@ -760,11 +729,44 @@ class OpportunityService:
         # refresh() opens a transaction; close it before multi-minute AI extraction.
         await self.session.commit()
         try:
+            reused_extraction: ExtractedOpportunity | None = None
+            reused_model: str | None = None
+            if reuse_analysis_version is not None:
+                saved = await self.session.scalar(
+                    select(OpportunityAnalysis).where(
+                        OpportunityAnalysis.organization_id == self.organization_id,
+                        OpportunityAnalysis.opportunity_id == opportunity_id,
+                        OpportunityAnalysis.version == reuse_analysis_version,
+                        OpportunityAnalysis.status.in_(
+                            [AnalysisStatus.NEEDS_REVIEW, AnalysisStatus.COMPLETE]
+                        ),
+                    )
+                )
+                if (
+                    saved is None
+                    or saved.source_snapshot != source_text
+                    or not isinstance(saved.extracted_metadata, dict)
+                ):
+                    raise HTTPException(
+                        status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        "Saved requirements are no longer available for this source. "
+                        "Re-analyze instead.",
+                    )
+                try:
+                    reused_extraction = ExtractedOpportunity.model_validate(saved.extracted_metadata)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        "Saved requirements are incomplete or invalid. Re-analyze instead.",
+                    ) from exc
+                reused_model = saved.model_name
             if reused_extraction is not None:
                 extracted = reused_extraction
                 analysis.model_name = reused_model
-                logger.info("Reusing completed extraction for matching: opportunity=%s version=%s",
-                            opportunity_id, reuse_analysis_version)
+                logger.info(
+                    "Reusing completed extraction for matching: opportunity=%s version=%s",
+                    opportunity_id, reuse_analysis_version,
+                )
             else:
                 extractor = GeminiRequirementExtractor()
                 capped_source = source_text[
@@ -895,8 +897,8 @@ class OpportunityService:
             )
             if partial_review:
                 analysis.error_message = (
-                    "Preliminary candidate matches are available for roles with extracted "
-                    "qualifications. Review missing requirements for: "
+                    "Matching is limited to roles with extracted qualifications. "
+                    "Review missing requirements for: "
                     + "; ".join(unresolved)
                     + ". Full team recommendations and readiness remain unverified."
                 )
