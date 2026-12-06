@@ -8,8 +8,8 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.ai_job import AIJob
 from app.models.opportunity import OpportunityAnalysis
-
 from app.schemas.opportunity import ExtractedOpportunity
 
 
@@ -486,3 +486,103 @@ async def test_analysis_retry_recovers_older_checkpoint_when_latest_was_lost(
         )
     assert third_response.status_code == 200, third_response.text
     assert calls == [set(), {1, 2}, {1, 2}]
+
+
+async def test_partial_requirements_match_available_roles_and_reuse_saved_source(
+    client: AsyncClient, session: AsyncSession,
+) -> None:
+    registration = await register(client, "partial-role-review")
+    person_id = await create_person_with_capabilities(client, registration)
+    created = await client.post(
+        "/api/v1/opportunities",
+        headers=headers(registration),
+        json={"title": "Engineering assignment"},
+    )
+    assert created.status_code == 201
+    opportunity_id = created.json()["id"]
+    base = f"/api/v1/opportunities/{opportunity_id}"
+    response = await client.post(
+        f"{base}/sources/text",
+        headers=headers(registration),
+        json={"text": "Senior Data Engineer with Python. A second specialist is also required."},
+    )
+    assert response.status_code == 201
+    extracted = ExtractedOpportunity.model_validate(
+        {
+            "summary": "Two roles, one with missing qualifications.",
+            "roles": [
+                {
+                    "title": "Senior Data Engineer",
+                    "quantity": 1,
+                    "requirements": [
+                        {
+                            "requirement_type": "skill",
+                            "importance": "mandatory",
+                            "label": "Python",
+                            "normalized_value": "Python",
+                            "weight": 3,
+                        }
+                    ],
+                },
+                {"title": "Second specialist", "quantity": 1, "requirements": []},
+            ],
+        }
+    )
+    with patch(
+        "app.services.opportunities.GeminiRequirementExtractor.extract",
+        new=AsyncMock(return_value=extracted),
+    ):
+        first = await client.post(f"{base}/analyze", headers=headers(registration))
+    assert first.status_code == 200, first.text
+    assert first.json()["status"] == "needs_review"
+    assert first.json()["readiness_score"] is None
+    assert "Second specialist" in first.json()["error_message"]
+    roles = (await client.get(f"{base}/roles", headers=headers(registration))).json()
+    by_title = {role["title"]: role for role in roles}
+    for title, expected_count in [("Senior Data Engineer", 1), ("Second specialist", 0)]:
+        matches = await client.get(
+            f"{base}/roles/{by_title[title]['id']}/matches", headers=headers(registration)
+        )
+        assert matches.status_code == 200
+        assert len(matches.json()) == expected_count
+        if expected_count:
+            assert matches.json()[0]["person_id"] == person_id
+            assert matches.json()[0]["mandatory_failed"] is False
+    teams = await client.get(f"{base}/teams", headers=headers(registration))
+    assert teams.status_code == 200
+    assert teams.json() == []
+
+    version = first.json()["version"]
+    with patch(
+        "app.services.opportunities.GeminiRequirementExtractor.extract",
+        new=AsyncMock(side_effect=AssertionError("Saved matching must not re-extract the tender")),
+    ):
+        reused = await client.post(
+            f"{base}/analyze?reuse_analysis_version={version}",
+            headers=headers(registration),
+        )
+    assert reused.status_code == 200, reused.text
+    assert reused.json()["status"] == "needs_review"
+    assert reused.json()["version"] == version + 1
+    assert reused.json()["readiness_score"] is None
+
+    queued = await client.post(
+        f"{base}/analyze/start?reuse_analysis_version={version + 1}",
+        headers=headers(registration),
+    )
+    assert queued.status_code == 202, queued.text
+    job = await session.get(AIJob, UUID(queued.json()["job_id"]))
+    assert job is not None
+    assert job.payload["reuse_analysis_version"] == version + 1
+
+    changed = await client.post(
+        f"{base}/sources/text",
+        headers=headers(registration),
+        json={"text": "Amended qualifications for the second specialist are now required."},
+    )
+    assert changed.status_code == 201
+    rejected = await client.post(
+        f"{base}/analyze/start?reuse_analysis_version={version + 1}",
+        headers=headers(registration),
+    )
+    assert rejected.status_code == 409

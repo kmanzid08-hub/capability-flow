@@ -459,7 +459,11 @@ export function RoleWorkspace({
           </span>
         </div>
 
-        {query.isLoading ? (
+        {!role.requirements.some((req) => req.importance !== "informational") ? (
+          <p className="rounded-xl bg-amber-50 p-4 text-sm text-amber-800">
+            No assessable qualifications were extracted. Review this role before ranking candidates.
+          </p>
+        ) : query.isLoading ? (
           <p className="rounded-xl bg-slate-50 p-4 text-sm text-slate-500">
             Loading candidate matches…
           </p>

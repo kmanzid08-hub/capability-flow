@@ -228,6 +228,7 @@ class AIJobWorker:
                 )
 
         if job.job_type == AIJobType.OPPORTUNITY_ANALYSIS:
+            reuse_version = (job.payload or {}).get("reuse_analysis_version")
             async with AsyncSessionLocal() as session:
                 analysis = await OpportunityService(
                     session,
@@ -236,6 +237,9 @@ class AIJobWorker:
                 ).analyze(
                     job.entity_id,
                     resume_interrupted=True,
+                    reuse_analysis_version=(
+                        reuse_version if isinstance(reuse_version, int) else None
+                    ),
                 )
             return {
                 "opportunity_id": str(job.entity_id),
