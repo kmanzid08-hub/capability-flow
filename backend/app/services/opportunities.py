@@ -42,6 +42,7 @@ from app.repositories.opportunities import OpportunityRepository
 from app.schemas.opportunity import ExtractedOpportunity, OpportunityCreate, OpportunityUpdate
 from app.services.ai_jobs import AIJobService
 from app.services.consultant_retrieval import ConsultantEvidenceRetriever, summarize_shadow_recall
+from app.services.explicit_staffing import reconcile_explicit_staffing
 from app.services.matching import CandidateEvaluation, MatchingEngine, PersonProfile
 from app.services.opportunity_metadata import suggest_metadata
 from app.services.opportunity_source_storage import OpportunitySourceStorage
@@ -861,6 +862,7 @@ class OpportunityService:
                 )
                 analysis.model_name = extractor.model_name
             await self.session.commit()
+            extracted = reconcile_explicit_staffing(extracted, source_text)
             await self._persist_extracted(opportunity, analysis, extracted)
 
             unresolved = [
@@ -947,7 +949,9 @@ class OpportunityService:
         analysis.extracted_summary = extracted.summary
         analysis.extracted_metadata = extracted.model_dump(mode="json")
         if extracted.title and (
-            not opportunity.title or opportunity.title.lower().startswith("untitled")
+            not opportunity.title
+            or opportunity.title.lower().startswith("untitled")
+            or opportunity.title.casefold().startswith("standard request for proposals")
         ):
             opportunity.title = extracted.title
         if extracted.client_name and not opportunity.client_name:
