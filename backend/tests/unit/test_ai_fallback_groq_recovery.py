@@ -261,3 +261,63 @@ def test_provider_json_validation_token_exhaustion_is_truncation() -> None:
     assert FallbackAI._is_output_truncated(exc)
     assert not FallbackAI._is_hard_rate_limit(exc)
     assert not FallbackAI._is_output_truncated(ValueError("daily quota exceeded"))
+
+
+@pytest.mark.asyncio
+async def test_groq_short_tpm_limit_retries_same_section(monkeypatch: pytest.MonkeyPatch) -> None:
+    ai = object.__new__(FallbackAI)
+    calls = []
+    delays = []
+
+    async def chat(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs["user_prompt"])
+        if len(calls) == 1:
+            raise RuntimeError(
+                "Rate limit reached on tokens per minute (TPM). Please try again in 7.53s."
+            )
+        return {"roles": []}
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(ai, "_chat_json", chat)
+    monkeypatch.setattr("app.services.ai_fallback.asyncio.sleep", sleep)
+    result = await ai._groq_structured_with_retry(
+        client=None,
+        model="openai/gpt-oss-120b",
+        system_prompt="system",
+        user_prompt="tender section",
+        schema={"type": "object"},
+        max_tokens=3000,
+        retry_short_limits=True,
+    )
+    assert result == {"roles": []}
+    assert calls == ["tender section", "tender section"]
+    assert delays == pytest.approx([8.53])
+
+
+@pytest.mark.asyncio
+async def test_groq_daily_quota_does_not_retry_inline(monkeypatch: pytest.MonkeyPatch) -> None:
+    ai = object.__new__(FallbackAI)
+    calls = []
+
+    async def chat(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs["user_prompt"])
+        raise RuntimeError("Daily quota exceeded. Please try again in 1h.")
+
+    async def sleep(delay: float) -> None:
+        raise AssertionError("Daily quota must not trigger inline retries")
+
+    monkeypatch.setattr(ai, "_chat_json", chat)
+    monkeypatch.setattr("app.services.ai_fallback.asyncio.sleep", sleep)
+    with pytest.raises(RuntimeError, match="Daily quota"):
+        await ai._groq_structured_with_retry(
+            client=None,
+            model="openai/gpt-oss-120b",
+            system_prompt="system",
+            user_prompt="tender section",
+            schema={"type": "object"},
+            max_tokens=3000,
+            retry_short_limits=True,
+        )
+    assert calls == ["tender section"]

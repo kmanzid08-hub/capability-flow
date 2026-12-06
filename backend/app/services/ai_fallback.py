@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import logging
@@ -6,7 +7,11 @@ from typing import Any
 from openai import AsyncOpenAI
 
 from app.core.config import Settings
-from app.services.ai_provider_health import ProviderName, get_provider_health
+from app.services.ai_provider_health import (
+    ProviderName,
+    classify_provider_failure,
+    get_provider_health,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -522,6 +527,49 @@ class FallbackAI:
 
         raise AllAIProvidersUnavailable("OpenAI did not return usable structured output")
 
+    async def _groq_structured_with_retry(
+        self,
+        *,
+        client: AsyncOpenAI,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        schema: dict[str, Any],
+        max_tokens: int,
+        retry_short_limits: bool,
+    ) -> dict[str, Any]:
+        # A short TPM window is not an exhausted daily quota. Honor the
+        # provider's delay without throwing away the current source section.
+        for attempt in range(3):
+            try:
+                return await self._chat_json(
+                    client=client,
+                    model=model,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    schema=schema,
+                    max_tokens=max_tokens,
+                    require_parameters=False,
+                )
+            except Exception as exc:
+                disposition = classify_provider_failure(exc)
+                delay = disposition.cooldown_seconds
+                if (
+                    not retry_short_limits
+                    or attempt >= 2
+                    or disposition.kind != "rate_limit"
+                    or delay is None
+                    or delay > 60
+                ):
+                    raise
+                logger.info(
+                    "Groq short rate limit; retrying current tender section: "
+                    "model=%s delay_seconds=%.2f attempt=%s/3",
+                    model, delay + 1.0, attempt + 2,
+                )
+                await asyncio.sleep(delay + 1.0)
+        raise AssertionError("Groq retry loop exhausted unexpectedly")
+
     async def _generate_groq(
         self,
         *,
@@ -576,14 +624,14 @@ class FallbackAI:
         for model in candidates:
             structured_error: Exception | None = None
             try:
-                data = await self._chat_json(
+                data = await self._groq_structured_with_retry(
                     client=client,
                     model=model,
                     system_prompt=system_prompt,
                     user_prompt=user_prompt,
                     schema=schema,
                     max_tokens=max_tokens,
-                    require_parameters=False,
+                    retry_short_limits=mode == "opportunity",
                 )
                 logger.info(
                     "AI fallback succeeded with provider=groq model=%s mode=json_schema",
