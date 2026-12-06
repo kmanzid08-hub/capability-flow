@@ -826,17 +826,13 @@ class OpportunityService:
             )
             has_assessable_requirements = any(role.requirements for role in extracted.roles)
 
-            if (
-                not extracted.roles
-                or not has_assessable_requirements
-                or mandatory_without_requirements
-            ):
+            if not extracted.roles or not has_assessable_requirements:
                 analysis.status = AnalysisStatus.NEEDS_REVIEW
                 analysis.readiness_score = None
                 analysis.completed_at = datetime.now(UTC)
                 analysis.error_message = (
-                    "The source was read successfully, but it does not contain enough explicit "
-                    "role and qualification information for reliable capability matching."
+                    "The source was read successfully, but no assessable role qualifications "
+                    "were extracted. Review the source and extracted roles before matching."
                 )
                 if not workflow_locked:
                     opportunity.status = OpportunityStatus.NEEDS_REVIEW
@@ -846,11 +842,33 @@ class OpportunityService:
 
             analysis.status = AnalysisStatus.MATCHING
             await self.session.commit()
-            await self._run_matching(opportunity, analysis)
-            analysis.status = AnalysisStatus.COMPLETE
+            await self._run_matching(
+                opportunity, analysis, partial_review=mandatory_without_requirements
+            )
+            analysis.status = (
+                AnalysisStatus.NEEDS_REVIEW
+                if mandatory_without_requirements
+                else AnalysisStatus.COMPLETE
+            )
+            if mandatory_without_requirements:
+                unresolved = [
+                    role.title for role in extracted.roles
+                    if role.is_mandatory and not role.requirements
+                ]
+                analysis.error_message = (
+                    "Preliminary candidate matches are available for roles with extracted "
+                    "qualifications. Review missing requirements for: "
+                    + "; ".join(unresolved)
+                    + ". Full team recommendations and readiness remain unverified."
+                )
+                analysis.readiness_score = None
             analysis.completed_at = datetime.now(UTC)
             if not workflow_locked:
-                opportunity.status = OpportunityStatus.READY
+                opportunity.status = (
+                    OpportunityStatus.NEEDS_REVIEW
+                    if mandatory_without_requirements
+                    else OpportunityStatus.READY
+                )
             await self.session.commit()
             await self.session.refresh(analysis)
             return analysis
@@ -958,7 +976,10 @@ class OpportunityService:
             )
         await self.session.commit()
 
-    async def _run_matching(self, opportunity: Opportunity, analysis: OpportunityAnalysis) -> None:
+    async def _run_matching(
+        self, opportunity: Opportunity, analysis: OpportunityAnalysis,
+        *, partial_review: bool = False,
+    ) -> None:
         profiles = await self.matching.load_profiles()
         roles = await self.repo.roles(analysis.id)
         # SQLAlchemy autobegins on SELECT. End this read transaction before
@@ -1017,6 +1038,24 @@ class OpportunityService:
         for role in roles:
             requirements = await self.repo.requirements(role.id)
             requirements_by_role[role.id] = requirements
+            if not requirements:
+                # No qualifications means unknown, never a zero-requirement pass.
+                self.repo.add(
+                    CapabilityGap(
+                        organization_id=self.organization_id,
+                        opportunity_id=opportunity.id,
+                        analysis_id=analysis.id,
+                        role_id=role.id,
+                        severity="warning",
+                        label=f"Role requirements need review: {role.title}",
+                        recommendation=(
+                            "No assessable qualifications were extracted. Review the source "
+                            "before ranking candidates for this role."
+                        ),
+                    )
+                )
+                await self.session.commit()
+                continue
             await self.session.commit()
 
             evaluations: list[CandidateEvaluation] = []
@@ -1156,6 +1195,12 @@ class OpportunityService:
             await self.session.commit()
 
         await self.session.commit()
+        if partial_review:
+            # Do not produce a complete team or company readiness from an
+            # incomplete mandatory-role definition set.
+            analysis.readiness_score = None
+            await self.session.commit()
+            return
         analysis.status = AnalysisStatus.BUILDING_TEAM
         await self.session.commit()
 
@@ -1342,6 +1387,8 @@ class OpportunityService:
             best: CandidateMatch | None = matches[0] if matches else None
             best_evaluation = best_evaluation_by_role.get(role.id)
             role_requirements = requirements_by_role.get(role.id, [])
+            if not role_requirements:
+                continue
 
             failed_labels: list[str] = []
             verification_labels: list[str] = []
