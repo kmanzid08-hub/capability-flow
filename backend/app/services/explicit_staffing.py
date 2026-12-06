@@ -135,8 +135,9 @@ def confirmed_scored_roster(source: str) -> tuple[ScoredRole, ...] | None:
         if _HEADER.search(section):
             continue
         result = _parse_schedule(section, headcount, int(header.group(1)))
-        if result is not None:
-            schedules.append(result)
+        if result is None:
+            return None
+        schedules.append(result)
     if len(schedules) < 2:
         return None
 
@@ -188,7 +189,11 @@ def _clause_requirements(clause: ScoredClause) -> list[RequirementDraft]:
     if degree:
         fields = [part.strip() for part in re.split(r"[,;]|\bor\b", degree.group(2), flags=re.I)
                   if part.strip()]
-        if fields and all(re.fullmatch(r"[\w -]{2,80}", field) for field in fields):
+        if fields and all(
+            re.fullmatch(r"[\w -]{2,80}", field)
+            and not re.search(r"\b(?:equivalent|related|relevant|other|higher)\b", field, re.I)
+            for field in fields
+        ):
             return [_draft(
                 clause, RequirementType.EDUCATION,
                 minimum_degree_level=degree.group(1).lower(),
@@ -267,6 +272,7 @@ def reconcile_explicit_staffing(
         return extracted
 
     roles: list[RoleDraft] = []
+    source_key = _key(source)
     for item in roster:
         requirements: list[RequirementDraft] = []
         for clause in item.clauses:
@@ -275,7 +281,6 @@ def reconcile_explicit_staffing(
         # matching role, but never add another slot for a generic bidder or title
         # alias. Duplicate scored clauses already have authoritative definitions.
         clause_keys = [_key(clause.text) for clause in item.clauses]
-        source_key = _key(source)
         for prior in extracted.roles:
             if _role_key(prior.title) != _role_key(item.title):
                 continue
