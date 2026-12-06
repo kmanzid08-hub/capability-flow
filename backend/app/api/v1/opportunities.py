@@ -363,7 +363,7 @@ async def start_opportunity_analysis(
 
     latest = await svc.repo.latest_analysis(opportunity_id)
     if reuse_analysis_version is not None:
-        source_text = "\n\n".join(source.raw_text or "" for source in sources).strip()
+        source_text = "\n\n".join(source.raw_text or "" for source in reversed(sources)).strip()
         source_text = source_text or opportunity.description or ""
         if (
             latest is None
@@ -432,9 +432,12 @@ async def analyze_opportunity(
     membership: ActiveMembership,
     user: CurrentUser,
     session: SessionDep,
+    reuse_analysis_version: int | None = None,
 ) -> OpportunityAnalysis:
     require_write_access(membership)
-    return await service(session, membership, user).analyze(opportunity_id)
+    return await service(session, membership, user).analyze(
+        opportunity_id, reuse_analysis_version=reuse_analysis_version
+    )
 
 
 @router.get("/{opportunity_id}/analysis", response_model=AnalysisResponse)
