@@ -11,19 +11,22 @@ An audit manager/Team leader (30 pts);
 - Must have Bachelor's in Auditing, Finance, or, Accounting; (10 marks)
 -Must have CPA or ACCA (Please attach the completion certificates) (5 marks);
 - He or She must be a member of ICPAR with a supporting valid certificate to practice. (5 marks).
--He/She must have professional experience in auditing proven by two good completion certificates (10 marks);
+-He/She must have professional experience in auditing proven by two good completion
+certificates (10 marks);
 Senior auditor (No 1)/20pts.
 Must have a bachelor's degree in Auditing; Finance or Accounting (10 marks).
 Must have CPA or ACCA (Please attach the certificates) (4 marks)
 He/She must be a member of ICPAR with a supporting valid certificate to practice.
 (4 marks).
-Must have at least three (3) years of professional experience in auditing proven by a signed CV (2 marks)
+Must have at least three (3) years of professional experience in auditing
+proven by a signed CV (2 marks)
 Senior auditor (No 2); (20 pts)
 Must have a bachelor's degree in Auditing; Finance or Accounting. (10 pts).
 Must have CPA or ACCA (Please attach the certificates) (4 pts)
 He/She must be a member of ICPAR with a supporting valid certificate to practice.
 (4 Pts)
-Must have at least three (3) years of professional experience in auditing proven by a signed CV (2 Pts);
+Must have at least three (3) years of professional experience in auditing
+proven by a signed CV (2 Pts);
 B. Adequacy of the methodology (30 Pts).
 """
 SOURCE = (
@@ -115,3 +118,22 @@ def test_conflicting_qualification_schedules_require_review_not_automatic_rewrit
     )
     assert confirmed_scored_roster(inconsistent) is None
     assert confirmed_scored_roster(SOURCE.replace("(10 marks)", "(9 marks)", 1)) is None
+
+
+def test_staff_wide_conditions_remain_reviewable_not_extra_roles() -> None:
+    source = (
+        "QUALIFICATIONS, SKILLS, AND TEAMWORK\n"
+        "Required skills:\n"
+        "Demonstrated experience on internationally funded projects;\n"
+        "Teamwork (requirement of auditing firm staff):\n"
+        "Good interpersonal skills;\n"
+        "General and Specific experience of the firm.\n"
+        + SOURCE.replace("TITLE OF THE TENDER: Financial audit assignment\n", "")
+    )
+    result = reconcile_explicit_staffing(_extracted(), source)
+    assert len(result.roles) == 3
+    assert len(result.team_requirements) == 2
+    assert all(
+        req.requirement_type == RequirementType.CUSTOM and req.source_excerpt
+        for req in result.team_requirements
+    )
