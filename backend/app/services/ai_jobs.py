@@ -321,45 +321,62 @@ class AIJobQueueService:
             await self.session.commit()
             return AIJobStatus.CANCELLED
 
-        if retryable and job.attempt_count < job.max_attempts:
+        provider_delay: int | None = None
+        if (
+            retryable
+            and job.job_type == AIJobType.OPPORTUNITY_ANALYSIS
+            and code == "http_503"
+            and "All configured AI providers are currently unavailable" in message
+        ):
+            # A provider-specific cooldown must not block a healthy fallback.
+            # Only defer until the earliest reset if every configured provider
+            # has a known, future cooldown.
+            from app.services.ai_provider_health import get_provider_health
+
+            configured = {
+                "gemini": bool(self.settings.gemini_api_key),
+                "groq": bool(self.settings.groq_api_key),
+                "openrouter": bool(self.settings.openrouter_api_key),
+                "openai": bool(self.settings.openai_api_key),
+            }
+            snapshots = [
+                snapshot for snapshot in get_provider_health().snapshots()
+                if configured.get(snapshot.provider, False)
+            ]
+            next_probe = [
+                snapshot.opened_until
+                for snapshot in snapshots
+                if (
+                    snapshot.status == "cooldown"
+                    and snapshot.opened_until is not None
+                    and snapshot.opened_until > now
+                )
+            ]
+            if snapshots and len(next_probe) == len(snapshots):
+                provider_delay = min(
+                    86_400, int((min(next_probe) - now).total_seconds()) + 20
+                )
+
+        # A bounded quota-specific extension prevents temporary provider
+        # unavailability from exhausting the ordinary retry allowance. Never
+        # retry forever; the job remains cancellable and has a 48-hour deadline.
+        started_at = job.started_at or now
+        if started_at.tzinfo is None:
+            started_at = started_at.replace(tzinfo=UTC)
+        quota_extension = (
+            provider_delay is not None
+            and job.attempt_count < 12
+            and now + timedelta(seconds=provider_delay) < started_at + timedelta(hours=48)
+        )
+        if retryable and (job.attempt_count < job.max_attempts or quota_extension):
             delay = min(
                 self.settings.ai_job_retry_max_seconds,
                 self.settings.ai_job_retry_base_seconds * (2 ** max(job.attempt_count - 1, 0)),
             )
-            if (
-                job.job_type == AIJobType.OPPORTUNITY_ANALYSIS
-                and code == "http_503"
-                and "All configured AI providers are currently unavailable" in message
-            ):
-                # If all fallbacks are cooling down, a 5-second retry only
-                # wastes another job attempt. Persist the next provider
-                # availability time so a restart won't cause early retries.
-                from app.services.ai_provider_health import get_provider_health
-
-                configured = {
-                    "gemini": bool(self.settings.gemini_api_key),
-                    "groq": bool(self.settings.groq_api_key),
-                    "openrouter": bool(self.settings.openrouter_api_key),
-                    "openai": bool(self.settings.openai_api_key),
-                }
-                next_probe = [
-                    snapshot.opened_until
-                    for snapshot in get_provider_health().snapshots()
-                    if (
-                        configured.get(snapshot.provider, False)
-                        and snapshot.status == "cooldown"
-                        and snapshot.opened_until is not None
-                        and snapshot.opened_until > now
-                    )
-                ]
-                if next_probe:
-                    delay = max(
-                        delay,
-                        min(
-                            86_400,
-                            int((min(next_probe) - now).total_seconds()) + 20,
-                        ),
-                    )
+            if provider_delay is not None:
+                delay = max(delay, provider_delay)
+            if quota_extension and job.attempt_count >= job.max_attempts:
+                job.max_attempts = job.attempt_count + 1
             job.status = AIJobStatus.RETRYING
             job.available_at = now + timedelta(seconds=delay)
             job.heartbeat_at = None
