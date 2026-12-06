@@ -11,7 +11,12 @@ import re
 from dataclasses import dataclass
 
 from app.models.opportunity_enums import RequirementImportance, RequirementType
-from app.schemas.opportunity import ExtractedOpportunity, RequirementDraft, RoleDraft
+from app.schemas.opportunity import (
+    ExtractedOpportunity,
+    RequirementDraft,
+    RoleDraft,
+    TeamRequirementDraft,
+)
 
 _SCORE = re.compile(
     r"(?:\(\s*|/\s*)(\d+)\s*(?:pts?\.?|marks?|points?)\s*\)?[.;]?\s*$",
@@ -264,6 +269,48 @@ def _clause_requirements(clause: ScoredClause) -> list[RequirementDraft]:
     return [_draft(clause, RequirementType.CUSTOM, evidence_required=True)]
 
 
+
+def _shared_staff_conditions(source: str) -> list[TeamRequirementDraft]:
+    """Preserve explicit unscored staff-wide conditions, without inventing roles.
+
+    Only recognize a bounded qualifications/skills/teamwork section immediately
+    preceding a scored staff schedule. Collective applicability and proof remain
+    for review; a generic credential or similarity cannot satisfy these clauses.
+    """
+    found: list[TeamRequirementDraft] = []
+    for match in re.finditer(
+        r"(?im)^\s*(?:\d+\s*\.\s*)?qualifications,\s*skills,\s*and\s*teamwork\s*$",
+        source,
+    ):
+        header = _HEADER.search(source, match.end(), min(len(source), match.end() + 8000))
+        if header is None:
+            continue
+        block = source[match.end():header.start()]
+        collecting = False
+        for line in block.splitlines():
+            line = line.strip()
+            if re.fullmatch(r"required skills\s*:", line, re.I):
+                collecting = True
+                continue
+            if re.fullmatch(r"teamwork\s*\(requirement of .+ staff\)\s*:", line, re.I):
+                collecting = True
+                continue
+            if re.match(r"general and specific experience of the firm\b", line, re.I):
+                break
+            if collecting and line and len(line) <= 500:
+                clause = _clean(line)
+                if not clause:
+                    continue
+                found.append(TeamRequirementDraft(
+                    requirement_type=RequirementType.CUSTOM,
+                    importance=RequirementImportance.MANDATORY,
+                    label=f"Staff-wide condition: {clause}"[:500],
+                    source_excerpt=clause,
+                    weight=1.0,
+                ))
+    return found
+
+
 def reconcile_explicit_staffing(
     extracted: ExtractedOpportunity, source: str
 ) -> ExtractedOpportunity:
@@ -300,7 +347,17 @@ def reconcile_explicit_staffing(
     # Preserve the full-document extraction's separate team constraints.
     # Explicit staffing evidence does not waive them.
     assignment = re.search(r"(?im)^\s*title of the tender\s*:\s*(.+)$", source)
-    changes: dict[str, object] = {"roles": roles}
+    team_requirements = list(extracted.team_requirements)
+    existing = {
+        _key(requirement.source_excerpt or requirement.label)
+        for requirement in team_requirements
+    }
+    for requirement in _shared_staff_conditions(source):
+        key = _key(requirement.source_excerpt or requirement.label)
+        if key not in existing:
+            team_requirements.append(requirement)
+            existing.add(key)
+    changes: dict[str, object] = {"roles": roles, "team_requirements": team_requirements}
     if assignment:
         title = assignment.group(1).strip()[:500]
         changes.update(
