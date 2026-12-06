@@ -763,22 +763,31 @@ class OpportunityService:
                 for index, group in cached_parts.items()
             }
 
+            async def persist_checkpoint() -> None:
+                # Never share the mutable checkpoint map with the ORM JSON
+                # attribute. Mutating an aliased map before assignment can
+                # leave SQLAlchemy seeing equal old/new values and skip UPDATE.
+                analysis.extracted_metadata = {
+                    "_chunk_checkpoint": {
+                        "source_sha256": expected_hash,
+                        "chunk_count": chunks_count,
+                        "parts": dict(checkpoint_parts),
+                    }
+                }
+                await self.session.commit()
+
+            # Carry recovered sections into the new analysis immediately,
+            # even if its first new provider request fails.
+            if checkpoint_parts:
+                await persist_checkpoint()
+
             async def checkpoint_complete(
                 index: int, parts: list[ExtractedOpportunity]
             ) -> None:
                 checkpoint_parts[str(index)] = [
                     part.model_dump(mode="json") for part in parts
                 ]
-                analysis.extracted_metadata = {
-                    "_chunk_checkpoint": {
-                        "source_sha256": expected_hash,
-                        "chunk_count": chunks_count,
-                        "parts": checkpoint_parts,
-                    }
-                }
-                # A fresh object assignment ensures SQLAlchemy marks JSON
-                # as changed. One short DB commit per successful source chunk.
-                await self.session.commit()
+                await persist_checkpoint()
 
             extracted = await extractor.extract(
                 source_text,
