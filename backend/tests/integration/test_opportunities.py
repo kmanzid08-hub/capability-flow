@@ -357,12 +357,10 @@ async def test_analysis_retry_reuses_verified_chunks_after_provider_outage(
     client: AsyncClient,
 ) -> None:
     """A later attempt must not spend quota analyzing successful document parts."""
-    from fastapi import HTTPException
-    from app.db.session import get_db
-    from app.main import app
-    from app.models.opportunity import OpportunityAnalysis
-    from app.models.opportunity_enums import AnalysisStatus
-    from sqlalchemy import select
+    from app.services.requirement_extraction import (
+        GeminiRequirementExtractor,
+        RequirementExtractionError,
+    )
 
     registration = await register(client, "checkpoint-retry")
     created = await client.post(
@@ -375,7 +373,7 @@ async def test_analysis_retry_reuses_verified_chunks_after_provider_outage(
     response = await client.post(
         f"/api/v1/opportunities/{opportunity_id}/sources/text",
         headers=headers(registration),
-        json={"text": "Mandatory audit qualification and relevant experience. " * 100},
+        json={"text": "Mandatory audit qualification and relevant experience. " * 400},
     )
     assert response.status_code == 201
 
@@ -389,13 +387,13 @@ async def test_analysis_retry_reuses_verified_chunks_after_provider_outage(
         if attempts[0] == 1:
             assert on_chunk_completed is not None
             await on_chunk_completed(1, [first])
-            raise __import__(
-                "app.services.requirement_extraction", fromlist=["RequirementExtractionError"]
-            ).RequirementExtractionError("All AI providers unavailable")
-        assert 1 in completed_chunks
+            await on_chunk_completed(2, [first])
+            raise RequirementExtractionError("All AI providers unavailable")
+        assert set(completed_chunks or {}) == {1, 2}
+        if attempts[0] == 2:
+            raise RequirementExtractionError("Provider unavailable before any new chunk")
         return ExtractedOpportunity(summary="Tender evaluated with resumed evidence", roles=[])
 
-    from app.services.requirement_extraction import GeminiRequirementExtractor
     with patch.object(GeminiRequirementExtractor, "extract", new=fake_extract):
         first_response = await client.post(
             f"/api/v1/opportunities/{opportunity_id}/analyze",
@@ -406,5 +404,10 @@ async def test_analysis_retry_reuses_verified_chunks_after_provider_outage(
             f"/api/v1/opportunities/{opportunity_id}/analyze",
             headers=headers(registration),
         )
-    assert second_response.status_code == 200, second_response.text
-    assert calls == [set(), {1}]
+        assert second_response.status_code == 503
+        third_response = await client.post(
+            f"/api/v1/opportunities/{opportunity_id}/analyze",
+            headers=headers(registration),
+        )
+    assert third_response.status_code == 200, third_response.text
+    assert calls == [set(), {1, 2}, {1, 2}]
