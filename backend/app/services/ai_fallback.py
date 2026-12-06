@@ -45,10 +45,24 @@ class FallbackAI:
         )
 
     @staticmethod
+    def _is_output_truncated(exc: BaseException) -> bool:
+        message = str(exc).lower()
+        return isinstance(exc, AIOutputTruncated) or any(
+            marker in message
+            for marker in (
+                "aioutputtruncated",
+                "output token limit was reached",
+                "max completion tokens reached",
+                "max_completion_tokens reached",
+                "maximum completion tokens reached",
+            )
+        )
+
+    @staticmethod
     def _is_hard_rate_limit(exc: Exception) -> bool:
         # A model stopping because its response hit max_tokens is recoverable:
         # another model or a larger output budget may still succeed.
-        if isinstance(exc, AIOutputTruncated):
+        if FallbackAI._is_output_truncated(exc):
             return False
 
         status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
@@ -337,8 +351,8 @@ class FallbackAI:
             groq_max_tokens = min(max_tokens, 3500)
             openrouter_max_tokens = min(max_tokens, 3500)
         elif mode == "opportunity":
-            groq_max_tokens = min(max_tokens, 1600)
-            openrouter_max_tokens = min(max_tokens, 3000)
+            groq_max_tokens = min(max_tokens, 3000)
+            openrouter_max_tokens = min(max_tokens, 6000)
         else:
             groq_max_tokens = min(max_tokens, 4000)
             openrouter_max_tokens = min(max_tokens, 6000)
@@ -402,7 +416,10 @@ class FallbackAI:
                     snapshot.reason,
                     str(exc),
                 )
-                errors.append(f"{provider}: {type(exc).__name__}")
+                error_name = (
+                    "AIOutputTruncated" if self._is_output_truncated(exc) else type(exc).__name__
+                )
+                errors.append(f"{provider}: {error_name}")
                 continue
 
             # A valid response proves the provider itself is healthy even when a profile
@@ -707,9 +724,9 @@ class FallbackAI:
                 str(exc),
             )
 
-        if isinstance(structured_error, AIOutputTruncated):
+        if structured_error is not None and self._is_output_truncated(structured_error):
             retry_tokens = (
-                min(4000, max(max_tokens + 1000, 3000))
+                min(8192, max(max_tokens + 2000, 4000))
                 if mode == "opportunity"
                 else min(8192, max(max_tokens * 2, 6000))
             )
@@ -746,11 +763,20 @@ class FallbackAI:
             )
             raise structured_error
 
+        if (
+            mode == "opportunity"
+            and structured_error is not None
+            and self._is_output_truncated(structured_error)
+        ):
+            # Do not repeat a known truncated request with an even larger prompt.
+            # The extractor can split the original source while retaining evidence.
+            raise AIOutputTruncated("OpenRouter output token limit was reached") from structured_error
+
         # Some free models expose JSON mode even when JSON Schema mode is unstable.
         # Opportunity extraction gets a larger second-chance budget because the
         # result can contain many roles and requirements.
         json_object_tokens = (
-            min(4000, max(max_tokens, 3000)) if mode == "opportunity" else max_tokens
+            min(6000, max(max_tokens, 3000)) if mode == "opportunity" else max_tokens
         )
         data = await self._chat_json_object(
             client=client,
@@ -780,6 +806,9 @@ class FallbackAI:
         extra_body: dict[str, Any] | None = None
         if require_parameters:
             extra_body = {"provider": {"require_parameters": True}}
+        elif model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
+            # Groq GPT-OSS defaults to medium reasoning, consuming completion tokens.
+            extra_body = {"reasoning_effort": "low"}
 
         response = await client.chat.completions.create(
             model=model,

@@ -72,3 +72,28 @@ async def test_small_truncated_section_does_not_retry_forever() -> None:
             "line\n" * 50, chunk_index=1, chunk_count=1
         )
     assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_groq_validation_budget_failure_triggers_split() -> None:
+    extractor = object.__new__(GeminiRequirementExtractor)
+    calls: list[int] = []
+
+    async def extract_one(self, source_text, *, chunk_index, chunk_count):
+        calls.append(len(source_text))
+        if len(source_text) > 1800:
+            raise RequirementExtractionError("Fallback providers failed") from (
+                AllAIProvidersUnavailable(
+                    "groq: max completion tokens reached before generating a valid document"
+                )
+            )
+        return source_text
+
+    extractor._extract_one = MethodType(extract_one, extractor)
+    source = "Evidence of professional experience and qualifications.\n" * 60
+    parts = await extractor._extract_with_adaptive_split(
+        source, chunk_index=1, chunk_count=1
+    )
+    assert len(parts) > 1
+    assert all(len(part) <= 1800 for part in parts)
+    assert len(calls) > 1
