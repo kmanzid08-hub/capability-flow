@@ -669,6 +669,7 @@ class OpportunityService:
         opportunity_id: uuid.UUID,
         *,
         resume_interrupted: bool = False,
+        reuse_analysis_version: int | None = None,
     ) -> OpportunityAnalysis:
         if resume_interrupted:
             await self._recover_stale_analysis(
@@ -708,6 +709,37 @@ class OpportunityService:
         # A previous failed analysis can contain fully verified chunks of this
         # exact tender. Never mix results from a changed document or chunk size.
         previous = await self.repo.latest_analysis(opportunity_id)
+        reused_extraction: ExtractedOpportunity | None = None
+        reused_model: str | None = None
+        if reuse_analysis_version is not None:
+            saved = await self.session.scalar(
+                select(OpportunityAnalysis).where(
+                    OpportunityAnalysis.organization_id == self.organization_id,
+                    OpportunityAnalysis.opportunity_id == opportunity_id,
+                    OpportunityAnalysis.version == reuse_analysis_version,
+                    OpportunityAnalysis.status.in_(
+                        [AnalysisStatus.NEEDS_REVIEW, AnalysisStatus.COMPLETE]
+                    ),
+                )
+            )
+            if (
+                saved is None
+                or saved.source_snapshot != source_text
+                or not isinstance(saved.extracted_metadata, dict)
+            ):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "Saved requirements are no longer available for this source. Re-analyze instead.",
+                )
+            try:
+                reused_extraction = ExtractedOpportunity.model_validate(saved.extracted_metadata)
+            except ValueError as exc:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "Saved requirements are incomplete or invalid. Re-analyze instead.",
+                ) from exc
+            reused_model = saved.model_name
+
         version = await self.repo.next_analysis_version(opportunity_id)
         analysis = OpportunityAnalysis(
             organization_id=self.organization_id,
@@ -728,103 +760,114 @@ class OpportunityService:
         # refresh() opens a transaction; close it before multi-minute AI extraction.
         await self.session.commit()
         try:
-            extractor = GeminiRequirementExtractor()
-            capped_source = source_text[
-                : extractor.opportunity_settings.opportunity_max_source_characters
-            ]
-            expected_hash = hashlib.sha256(capped_source.encode("utf-8")).hexdigest()
-            chunks_count = len(extractor._chunk_source(capped_source))
-            cached_parts: dict[int, list[ExtractedOpportunity]] = {}
-            if previous is not None and previous.status == AnalysisStatus.FAILED:
-                # Recover verified sections from consecutive interrupted analyses.
-                # Earlier releases could lose a checkpoint when a later retry
-                # failed before saving a new section. Never cross a successful
-                # analysis or reuse sections from a changed source.
-                history = await self.session.scalars(
-                    select(OpportunityAnalysis)
-                    .where(
-                        OpportunityAnalysis.opportunity_id == opportunity_id,
-                        OpportunityAnalysis.organization_id == self.organization_id,
-                        OpportunityAnalysis.version < version,
-                    )
-                    .order_by(OpportunityAnalysis.version.desc())
-                    .limit(24)
-                )
-                for prior in history:
-                    if prior.status != AnalysisStatus.FAILED:
-                        break
-                    if prior.source_snapshot != source_text:
-                        break
-                    if not isinstance(prior.extracted_metadata, dict):
-                        continue
-                    checkpoint = prior.extracted_metadata.get("_chunk_checkpoint")
-                    if not (
-                        isinstance(checkpoint, dict)
-                        and checkpoint.get("source_sha256") == expected_hash
-                        and checkpoint.get("chunk_count") == chunks_count
-                        and isinstance(checkpoint.get("parts"), dict)
-                    ):
-                        continue
-                    for raw_index, payload in checkpoint["parts"].items():
-                        try:
-                            index = int(raw_index)
-                            if (
-                                index in cached_parts
-                                or not 1 <= index <= chunks_count
-                                or not isinstance(payload, list)
-                                or not payload
-                            ):
-                                continue
-                            cached_parts[index] = [
-                                ExtractedOpportunity.model_validate(part)
-                                for part in payload
-                            ]
-                        except (ValueError, TypeError):
-                            continue
-            checkpoint_parts: dict[str, list[dict[str, object]]] = {
-                str(index): [part.model_dump(mode="json") for part in group]
-                for index, group in cached_parts.items()
-            }
-
-            async def persist_checkpoint() -> None:
-                # Never share the mutable checkpoint map with the ORM JSON
-                # attribute. Mutating an aliased map before assignment can
-                # leave SQLAlchemy seeing equal old/new values and skip UPDATE.
-                analysis.extracted_metadata = {
-                    "_chunk_checkpoint": {
-                        "source_sha256": expected_hash,
-                        "chunk_count": chunks_count,
-                        "parts": dict(checkpoint_parts),
-                    }
-                }
-                await self.session.commit()
-
-            # Carry recovered sections into the new analysis immediately,
-            # even if its first new provider request fails.
-            if checkpoint_parts:
-                await persist_checkpoint()
-
-            async def checkpoint_complete(
-                index: int, parts: list[ExtractedOpportunity]
-            ) -> None:
-                checkpoint_parts[str(index)] = [
-                    part.model_dump(mode="json") for part in parts
+            if reused_extraction is not None:
+                extracted = reused_extraction
+                analysis.model_name = reused_model
+                logger.info("Reusing completed extraction for matching: opportunity=%s version=%s",
+                            opportunity_id, reuse_analysis_version)
+            else:
+                extractor = GeminiRequirementExtractor()
+                capped_source = source_text[
+                    : extractor.opportunity_settings.opportunity_max_source_characters
                 ]
-                await persist_checkpoint()
+                expected_hash = hashlib.sha256(capped_source.encode("utf-8")).hexdigest()
+                chunks_count = len(extractor._chunk_source(capped_source))
+                cached_parts: dict[int, list[ExtractedOpportunity]] = {}
+                if previous is not None and previous.status == AnalysisStatus.FAILED:
+                    # Recover verified sections from consecutive interrupted analyses.
+                    # Earlier releases could lose a checkpoint when a later retry
+                    # failed before saving a new section. Never cross a successful
+                    # analysis or reuse sections from a changed source.
+                    history = await self.session.scalars(
+                        select(OpportunityAnalysis)
+                        .where(
+                            OpportunityAnalysis.opportunity_id == opportunity_id,
+                            OpportunityAnalysis.organization_id == self.organization_id,
+                            OpportunityAnalysis.version < version,
+                        )
+                        .order_by(OpportunityAnalysis.version.desc())
+                        .limit(24)
+                    )
+                    for prior in history:
+                        if prior.status != AnalysisStatus.FAILED:
+                            break
+                        if prior.source_snapshot != source_text:
+                            break
+                        if not isinstance(prior.extracted_metadata, dict):
+                            continue
+                        checkpoint = prior.extracted_metadata.get("_chunk_checkpoint")
+                        if not (
+                            isinstance(checkpoint, dict)
+                            and checkpoint.get("source_sha256") == expected_hash
+                            and checkpoint.get("chunk_count") == chunks_count
+                            and isinstance(checkpoint.get("parts"), dict)
+                        ):
+                            continue
+                        for raw_index, payload in checkpoint["parts"].items():
+                            try:
+                                index = int(raw_index)
+                                if (
+                                    index in cached_parts
+                                    or not 1 <= index <= chunks_count
+                                    or not isinstance(payload, list)
+                                    or not payload
+                                ):
+                                    continue
+                                cached_parts[index] = [
+                                    ExtractedOpportunity.model_validate(part)
+                                    for part in payload
+                                ]
+                            except (ValueError, TypeError):
+                                continue
+                checkpoint_parts: dict[str, list[dict[str, object]]] = {
+                    str(index): [part.model_dump(mode="json") for part in group]
+                    for index, group in cached_parts.items()
+                }
 
-            extracted = await extractor.extract(
-                source_text,
-                completed_chunks=cached_parts,
-                on_chunk_completed=checkpoint_complete,
-            )
-            analysis.model_name = extractor.model_name
+                async def persist_checkpoint() -> None:
+                    # Never share the mutable checkpoint map with the ORM JSON
+                    # attribute. Mutating an aliased map before assignment can
+                    # leave SQLAlchemy seeing equal old/new values and skip UPDATE.
+                    analysis.extracted_metadata = {
+                        "_chunk_checkpoint": {
+                            "source_sha256": expected_hash,
+                            "chunk_count": chunks_count,
+                            "parts": dict(checkpoint_parts),
+                        }
+                    }
+                    await self.session.commit()
+
+                # Carry recovered sections into the new analysis immediately,
+                # even if its first new provider request fails.
+                if checkpoint_parts:
+                    await persist_checkpoint()
+
+                async def checkpoint_complete(
+                    index: int, parts: list[ExtractedOpportunity]
+                ) -> None:
+                    checkpoint_parts[str(index)] = [
+                        part.model_dump(mode="json") for part in parts
+                    ]
+                    await persist_checkpoint()
+
+                extracted = await extractor.extract(
+                    source_text,
+                    completed_chunks=cached_parts,
+                    on_chunk_completed=checkpoint_complete,
+                )
+                analysis.model_name = extractor.model_name
             await self.session.commit()
             await self._persist_extracted(opportunity, analysis, extracted)
 
-            mandatory_without_requirements = any(
-                role.is_mandatory and not role.requirements for role in extracted.roles
-            )
-            has_assessable_requirements = any(role.requirements for role in extracted.roles)
+            unresolved = [
+                role.title for role in extracted.roles
+                if not any(
+                    req.importance != RequirementImportance.INFORMATIONAL
+                    for req in role.requirements
+                )
+            ]
+            partial_review = bool(unresolved)
+            has_assessable_requirements = len(unresolved) < len(extracted.roles)
 
             if not extracted.roles or not has_assessable_requirements:
                 analysis.status = AnalysisStatus.NEEDS_REVIEW
@@ -843,18 +886,14 @@ class OpportunityService:
             analysis.status = AnalysisStatus.MATCHING
             await self.session.commit()
             await self._run_matching(
-                opportunity, analysis, partial_review=mandatory_without_requirements
+                opportunity, analysis, partial_review=partial_review
             )
             analysis.status = (
                 AnalysisStatus.NEEDS_REVIEW
-                if mandatory_without_requirements
+                if partial_review
                 else AnalysisStatus.COMPLETE
             )
-            if mandatory_without_requirements:
-                unresolved = [
-                    role.title for role in extracted.roles
-                    if role.is_mandatory and not role.requirements
-                ]
+            if partial_review:
                 analysis.error_message = (
                     "Preliminary candidate matches are available for roles with extracted "
                     "qualifications. Review missing requirements for: "
@@ -866,7 +905,7 @@ class OpportunityService:
             if not workflow_locked:
                 opportunity.status = (
                     OpportunityStatus.NEEDS_REVIEW
-                    if mandatory_without_requirements
+                    if partial_review
                     else OpportunityStatus.READY
                 )
             await self.session.commit()
@@ -1038,7 +1077,9 @@ class OpportunityService:
         for role in roles:
             requirements = await self.repo.requirements(role.id)
             requirements_by_role[role.id] = requirements
-            if not requirements:
+            if not any(
+                req.importance != RequirementImportance.INFORMATIONAL for req in requirements
+            ):
                 # No qualifications means unknown, never a zero-requirement pass.
                 self.repo.add(
                     CapabilityGap(
