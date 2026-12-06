@@ -345,6 +345,7 @@ async def start_opportunity_analysis(
     user: CurrentUser,
     session: SessionDep,
     resume_version: int | None = None,
+    reuse_analysis_version: int | None = None,
 ) -> dict[str, object]:
     """Start analysis without keeping the browser request open for the AI work."""
     require_write_access(membership)
@@ -361,6 +362,19 @@ async def start_opportunity_analysis(
         )
 
     latest = await svc.repo.latest_analysis(opportunity_id)
+    if reuse_analysis_version is not None:
+        source_text = "\n\n".join(source.raw_text or "" for source in sources).strip()
+        source_text = source_text or opportunity.description or ""
+        if (
+            latest is None
+            or latest.version != reuse_analysis_version
+            or latest.status not in {AnalysisStatus.NEEDS_REVIEW, AnalysisStatus.COMPLETE}
+            or latest.source_snapshot != source_text
+        ):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "The saved requirements have changed. Re-analyze the source instead.",
+            )
     active_statuses = {
         AnalysisStatus.QUEUED,
         AnalysisStatus.FETCHING,
@@ -393,7 +407,10 @@ async def start_opportunity_analysis(
             session,
             membership.organization_id,
             user.id,
-        ).enqueue_opportunity(opportunity_id=opportunity_id)
+        ).enqueue_opportunity(
+            opportunity_id=opportunity_id,
+            reuse_analysis_version=reuse_analysis_version,
+        )
     except AIJobQueueFull as exc:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
