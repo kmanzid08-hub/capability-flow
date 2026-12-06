@@ -1,9 +1,14 @@
 from io import BytesIO
 from unittest.mock import AsyncMock, patch
+from uuid import UUID
 
 from docx import Document
 
 from httpx import AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.opportunity import OpportunityAnalysis
 
 from app.schemas.opportunity import ExtractedOpportunity
 
@@ -405,6 +410,76 @@ async def test_analysis_retry_reuses_verified_chunks_after_provider_outage(
             headers=headers(registration),
         )
         assert second_response.status_code == 503
+        third_response = await client.post(
+            f"/api/v1/opportunities/{opportunity_id}/analyze",
+            headers=headers(registration),
+        )
+    assert third_response.status_code == 200, third_response.text
+    assert calls == [set(), {1, 2}, {1, 2}]
+
+
+async def test_analysis_retry_recovers_older_checkpoint_when_latest_was_lost(
+    client: AsyncClient, session: AsyncSession,
+) -> None:
+    """A later attempt must not spend quota analyzing successful document parts."""
+    from app.services.requirement_extraction import (
+        GeminiRequirementExtractor,
+        RequirementExtractionError,
+    )
+
+    registration = await register(client, "historical-checkpoint")
+    created = await client.post(
+        "/api/v1/opportunities",
+        headers=headers(registration),
+        json={"title": "Detailed consultancy request"},
+    )
+    assert created.status_code == 201
+    opportunity_id = created.json()["id"]
+    response = await client.post(
+        f"/api/v1/opportunities/{opportunity_id}/sources/text",
+        headers=headers(registration),
+        json={"text": "Mandatory audit qualification and relevant experience. " * 400},
+    )
+    assert response.status_code == 201
+
+    calls = []
+    attempts = [0]
+
+    async def fake_extract(self, source, *, completed_chunks=None, on_chunk_completed=None):
+        attempts[0] += 1
+        calls.append(set((completed_chunks or {}).keys()))
+        first = ExtractedOpportunity(summary="Previously verified evidence", roles=[])
+        if attempts[0] == 1:
+            assert on_chunk_completed is not None
+            await on_chunk_completed(1, [first])
+            await on_chunk_completed(2, [first])
+            raise RequirementExtractionError("All AI providers unavailable")
+        assert set(completed_chunks or {}) == {1, 2}
+        if attempts[0] == 2:
+            raise RequirementExtractionError("Provider unavailable before any new chunk")
+        return ExtractedOpportunity(summary="Tender evaluated with resumed evidence", roles=[])
+
+    with patch.object(GeminiRequirementExtractor, "extract", new=fake_extract):
+        first_response = await client.post(
+            f"/api/v1/opportunities/{opportunity_id}/analyze",
+            headers=headers(registration),
+        )
+        assert first_response.status_code == 503
+        second_response = await client.post(
+            f"/api/v1/opportunities/{opportunity_id}/analyze",
+            headers=headers(registration),
+        )
+        assert second_response.status_code == 503
+        # Simulate the historical defect: the latest failed attempt lost
+        # its metadata even though an earlier failed version retained it.
+        latest = await session.scalar(
+            select(OpportunityAnalysis)
+            .where(OpportunityAnalysis.opportunity_id == UUID(opportunity_id))
+            .order_by(OpportunityAnalysis.version.desc())
+        )
+        assert latest is not None
+        latest.extracted_metadata = {}
+        await session.commit()
         third_response = await client.post(
             f"/api/v1/opportunities/{opportunity_id}/analyze",
             headers=headers(registration),
