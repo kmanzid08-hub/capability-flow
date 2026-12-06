@@ -76,6 +76,7 @@ async function latestOpportunityAnalysis(
 export async function analyzeOpportunityWithRecovery(
   opportunityId: string,
   onProgress?: (message: string) => void,
+  reuseAnalysisVersion?: number,
 ): Promise<OpportunityAnalysis> {
   const deadline = Date.now() + ANALYSIS_WAIT_TIMEOUT_MS;
   let baselineVersion = 0;
@@ -108,8 +109,11 @@ export async function analyzeOpportunityWithRecovery(
   // every few seconds while it is polling.
   if (!baselineWasActive) {
     try {
+      const reuseQuery = reuseAnalysisVersion === undefined
+        ? ""
+        : `?reuse_analysis_version=${encodeURIComponent(String(reuseAnalysisVersion))}`;
       const started = await api<AnalysisStartResponse>(
-        `/opportunities/${opportunityId}/analyze/start`,
+        `/opportunities/${opportunityId}/analyze/start${reuseQuery}`,
         {
           method: "POST",
           timeoutMs: 30000,
