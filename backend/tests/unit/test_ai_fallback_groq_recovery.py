@@ -108,7 +108,7 @@ async def test_opportunity_fallback_uses_provider_safe_groq_budget(
         mode="opportunity",
     )
 
-    assert captured == [1600]
+    assert captured == [3000]
 
 
 @pytest.mark.asyncio
@@ -181,7 +181,7 @@ async def test_opportunity_fallback_preserves_openrouter_budget_after_groq_failu
 
     assert data == {"roles": []}
     assert provider == "openrouter:test"
-    assert captured == [("groq", 1600), ("openrouter", 3000)]
+    assert captured == [("groq", 3000), ("openrouter", 6000)]
 
 
 class _GroqBadRequest(Exception):
@@ -252,3 +252,12 @@ def test_failed_generation_recovery_rejects_malformed_json() -> None:
         }
     )
     assert FallbackAI._recover_failed_generation_json(exc) is None
+
+
+def test_provider_json_validation_token_exhaustion_is_truncation() -> None:
+    exc = ValueError(
+        "json_validate_failed: max completion tokens reached before generating a valid document"
+    )
+    assert FallbackAI._is_output_truncated(exc)
+    assert not FallbackAI._is_hard_rate_limit(exc)
+    assert not FallbackAI._is_output_truncated(ValueError("daily quota exceeded"))
