@@ -293,7 +293,7 @@ async def test_groq_short_tpm_limit_retries_same_section(monkeypatch: pytest.Mon
     )
     assert result == {"roles": []}
     assert calls == ["tender section", "tender section"]
-    assert delays == [8.53]
+    assert delays == pytest.approx([8.53])
 
 
 @pytest.mark.asyncio
