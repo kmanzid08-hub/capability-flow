@@ -200,11 +200,11 @@ export function OpportunityPage() {
 
   const reanalyze =
     useMutation({
-      mutationFn: async () => {
+      mutationFn: async (reuseVersion?: number) => {
         if (!opportunityId) {
           throw new Error("Opportunity is unavailable.");
         }
-        return analyzeOpportunityWithRecovery(opportunityId);
+        return analyzeOpportunityWithRecovery(opportunityId, undefined, reuseVersion);
       },
 
       onSettled: () => {
@@ -468,7 +468,7 @@ export function OpportunityPage() {
             <button
               type="button"
               disabled={reanalyze.isPending || !canWrite}
-              onClick={() => reanalyze.mutate()}
+              onClick={() => reanalyze.mutate(undefined)}
               className="cf-button cf-button-secondary"
             >
               <RefreshCw
@@ -481,6 +481,19 @@ export function OpportunityPage() {
               />
               Re-analyze
             </button>
+            {analysis?.status === "needs_review" &&
+              roles.some((role) =>
+                role.requirements.some((req) => req.importance !== "informational"),
+              ) && (
+                <button
+                  type="button"
+                  disabled={reanalyze.isPending || !canWrite}
+                  onClick={() => reanalyze.mutate(analysis.version)}
+                  className="cf-button cf-button-secondary"
+                >
+                  Match available roles
+                </button>
+              )}
           </div>
         </div>
 
