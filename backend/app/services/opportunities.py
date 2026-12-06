@@ -735,22 +735,45 @@ class OpportunityService:
             expected_hash = hashlib.sha256(capped_source.encode("utf-8")).hexdigest()
             chunks_count = len(extractor._chunk_source(capped_source))
             cached_parts: dict[int, list[ExtractedOpportunity]] = {}
-            if (
-                previous is not None
-                and previous.status == AnalysisStatus.FAILED
-                and isinstance(previous.extracted_metadata, dict)
-            ):
-                checkpoint = previous.extracted_metadata.get("_chunk_checkpoint")
-                if (
-                    isinstance(checkpoint, dict)
-                    and checkpoint.get("source_sha256") == expected_hash
-                    and checkpoint.get("chunk_count") == chunks_count
-                    and isinstance(checkpoint.get("parts"), dict)
-                ):
+            if previous is not None and previous.status == AnalysisStatus.FAILED:
+                # Recover verified sections from consecutive interrupted analyses.
+                # Earlier releases could lose a checkpoint when a later retry
+                # failed before saving a new section. Never cross a successful
+                # analysis or reuse sections from a changed source.
+                history = await self.session.scalars(
+                    select(OpportunityAnalysis)
+                    .where(
+                        OpportunityAnalysis.opportunity_id == opportunity_id,
+                        OpportunityAnalysis.organization_id == self.organization_id,
+                        OpportunityAnalysis.version < version,
+                    )
+                    .order_by(OpportunityAnalysis.version.desc())
+                    .limit(24)
+                )
+                for prior in history:
+                    if prior.status != AnalysisStatus.FAILED:
+                        break
+                    if prior.source_snapshot != source_text:
+                        break
+                    if not isinstance(prior.extracted_metadata, dict):
+                        continue
+                    checkpoint = prior.extracted_metadata.get("_chunk_checkpoint")
+                    if not (
+                        isinstance(checkpoint, dict)
+                        and checkpoint.get("source_sha256") == expected_hash
+                        and checkpoint.get("chunk_count") == chunks_count
+                        and isinstance(checkpoint.get("parts"), dict)
+                    ):
+                        continue
                     for raw_index, payload in checkpoint["parts"].items():
                         try:
                             index = int(raw_index)
-                            if not 1 <= index <= chunks_count or not isinstance(payload, list):
+                            if (
+                                index in cached_parts
+                                or not 1 <= index <= chunks_count
+                                or not isinstance(payload, list)
+                                or not payload
+                            ):
                                 continue
                             cached_parts[index] = [
                                 ExtractedOpportunity.model_validate(part)
