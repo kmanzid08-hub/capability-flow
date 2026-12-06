@@ -244,8 +244,7 @@ class GeminiRequirementExtractor:
                 causes.append(current)
                 current = current.__cause__
             truncation = any(
-                "AIOutputTruncated" in str(cause)
-                or "output token limit was reached" in str(cause).lower()
+                FallbackAI._is_output_truncated(cause)
                 for cause in causes
             )
             if not truncation or depth >= 3 or len(source_text) < 1_200:
@@ -301,7 +300,10 @@ class GeminiRequirementExtractor:
         )
         user_prompt = (
             "Analyze the client opportunity below and return the complete structured result."
-            f"{chunk_note}\n\nSOURCE:\n{source_text}"
+            f"{chunk_note}\n"
+            "Use concise labels and excerpts; omit optional null/default fields. "
+            "Do not omit supported requirements to shorten the response.\n\n"
+            f"SOURCE:\n{source_text}"
         )
         gemini_error: Exception | None = None
 
@@ -374,7 +376,7 @@ class GeminiRequirementExtractor:
                     system_prompt=SYSTEM_INSTRUCTIONS,
                     user_prompt=user_prompt,
                     schema=schema,
-                    max_tokens=3000,
+                    max_tokens=6000,
                     mode="opportunity",
                 )
                 result = ExtractedOpportunity.model_validate(data)
