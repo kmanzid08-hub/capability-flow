@@ -481,10 +481,7 @@ export function OpportunityPage() {
               />
               Re-analyze
             </button>
-            {analysis?.status === "needs_review" &&
-              roles.some((role) =>
-                role.requirements.some((req) => req.importance !== "informational"),
-              ) && (
+            {analysis?.status === "needs_review" && roles.length > 0 && (
                 <button
                   type="button"
                   disabled={reanalyze.isPending || !canWrite}

@@ -55,6 +55,16 @@ example, if the source clearly says it is recruiting one consultant to conduct a
 evaluation, create an appropriate consultant/evaluator role. Do not create a role merely
 because a document discusses staff generally.
 
+Staffing precision:
+- A bidding firm, the client, contract administrator, procuring entity, and generic
+  mentions of consultants or personnel are not individual staffing positions.
+- Treat explicit named key-expert schedules and staffing evaluation criteria as the
+  strongest evidence for roles and quantities. A role repeated in the data sheet,
+  TOR, proposal template, or contract is not an additional appointment.
+- Preserve separately numbered positions. Do not infer separate jobs from deliverables,
+  responsibilities, standard procurement forms, or hypothetical substitution clauses.
+- Summarize the actual assignment and deliverables before standard tender boilerplate.
+
 Separate role-level requirements from team-level constraints. Preserve mandatory versus
 preferred wording. Normalize common skill, certification and degree names while keeping
 a human-readable label.
