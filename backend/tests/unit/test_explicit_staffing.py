@@ -5,7 +5,6 @@ from app.services.explicit_staffing import (
     reconcile_explicit_staffing,
 )
 
-
 SCHEDULE = """Qualifications of the staff (70 marks).
 An audit manager/Team leader (30 pts);
 - Must have Bachelor's in Auditing, Finance, or, Accounting; (10 marks)
