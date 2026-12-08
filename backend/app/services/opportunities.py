@@ -1635,7 +1635,10 @@ class OpportunityService:
         source_review = diagnostics.get("source") if isinstance(diagnostics, dict) else None
         source_pending = bool(
             isinstance(source_review, dict)
-            and (source_review.get("mandatory_review") or source_review.get("missing_role_headings"))
+            and (
+                source_review.get("mandatory_review")
+                or source_review.get("missing_role_headings")
+            )
         )
         analysis.readiness_score = None if source_pending else readiness
         self._save_diagnostic(analysis, "readiness", {
