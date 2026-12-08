@@ -481,14 +481,14 @@ export function OpportunityPage() {
               />
               Re-analyze
             </button>
-            {analysis?.status === "needs_review" && roles.length > 0 && (
+            {analysis && ["complete", "needs_review"].includes(analysis.status) && roles.length > 0 && (
                 <button
                   type="button"
                   disabled={reanalyze.isPending || !canWrite}
                   onClick={() => reanalyze.mutate(analysis.version)}
                   className="cf-button cf-button-secondary"
                 >
-                  Match available roles
+                  Refresh matching
                 </button>
               )}
           </div>
@@ -588,7 +588,7 @@ export function OpportunityPage() {
                       score={
                         analysis.readiness_score
                       }
-                      label="Company readiness"
+                      label={analysis.analysis_diagnostics?.readiness ? "Verified readiness" : "Legacy role-fit estimate"}
                     />
 
                     <div className="rounded-2xl border border-slate-200 bg-white p-5">
@@ -629,6 +629,83 @@ export function OpportunityPage() {
                     </div>
                   </div>
 
+                  {analysis.analysis_diagnostics?.readiness && (() => {
+                    const result = analysis.analysis_diagnostics.readiness;
+                    return (
+                      <div className="mt-5 rounded-xl border border-slate-200 p-4 text-sm">
+                        <p className="font-semibold">Staffing and compliance</p>
+                        <p className="mt-2 text-slate-600">
+                          {result.filled_slots}/{result.required_slots} distinct slots filled ·{" "}
+                          {result.verified_slots}/{result.required_slots} role slots verified
+                        </p>
+                        <p className="mt-1 text-slate-600">
+                          {result.verified_team_conditions}/{result.mandatory_team_conditions} mandatory team conditions verified
+                          {result.best_team_role_fit != null &&
+                            ` · Best team's average role fit: ${Math.round(result.best_team_role_fit)}%`}
+                        </p>
+                        <p className="mt-2 text-xs text-slate-500">
+                          Readiness measures verified role slots and mandatory team conditions in the best available distinct-person team, not the average of independent candidate scores.
+                          {!result.complete_team_found && " No full team was found in the retained candidate pool."}
+                        </p>
+                        {result.source_review_pending && (
+                          <p className="mt-2 text-amber-800">
+                            Readiness withheld: mandatory source requirements need verification.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  {analysis.analysis_diagnostics?.source && (() => {
+                    const review = analysis.analysis_diagnostics.source;
+                    return (
+                      <details className="mt-4 rounded-xl border border-slate-200 p-4 text-sm">
+                        <summary className="cursor-pointer font-medium">
+                          Source verification · {review.verified} anchored requirements ·{" "}
+                          {review.missing_excerpt + review.unsupported_excerpt} need review
+                        </summary>
+                        <p className="mt-2 text-xs text-slate-500">
+                          Source excerpts and explicit numeric experience thresholds are checked;
+                          a located quote does not prove full semantic correctness.
+                          {review.merged_roles > 0 && ` ${review.merged_roles} source-supported duplicate roles merged.`}
+                        </p>
+                        {review.findings.length > 0 && (
+                          <ul className="mt-3 list-disc space-y-1 pl-4 text-slate-600">
+                            {review.findings.map((finding, i) => <li key={i}>{finding}</li>)}
+                          </ul>
+                        )}
+                      </details>
+                    );
+                  })()}
+                  {analysis.analysis_diagnostics?.retrieval && (() => {
+                    const retrieval = analysis.analysis_diagnostics.retrieval;
+                    return (
+                      <details className="mt-4 rounded-xl border border-slate-200 p-4 text-sm">
+                        <summary className="cursor-pointer font-medium">
+                          Retrieval diagnostics · {retrieval.status.replaceAll("_", " ")}
+                        </summary>
+                        <p className="mt-2 text-xs text-slate-500">
+                          Shadow mode: retrieval does not control candidate rankings.
+                        </p>
+                        {retrieval.coverage && (
+                          <p className="mt-2 text-slate-600">
+                            {retrieval.coverage.embedded_records}/{retrieval.coverage.records} evidence records embedded ·{" "}
+                            {retrieval.coverage.embedded_people}/{retrieval.profiles} profiles with vectors
+                          </p>
+                        )}
+                        <div className="mt-3 divide-y divide-slate-100">
+                          {retrieval.roles.map((role, i) => (
+                            <div key={i} className="py-2">
+                              <p className="font-medium">{role.role}</p>
+                              <p className="text-xs text-slate-500">
+                                {role.mode} · {role.retained ?? "—"}/{role.baseline_top ?? "—"} baseline top candidates retained
+                                {role.lexical_retained != null && ` · Lexical-only: ${role.lexical_retained}`}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    );
+                  })()}
                   <div className="mt-7">
                     <h3 className="font-semibold">
                       AI-extracted summary

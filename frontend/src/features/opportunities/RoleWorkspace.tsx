@@ -227,6 +227,10 @@ function CandidateCard({
       ),
     );
   const evidenceConfidence = candidateEvidenceConfidence(candidate);
+  const needsVerification = candidate.requirement_matches.some(
+    (match) => match.status === "unverified" &&
+      requirements.get(match.requirement_id)?.importance === "mandatory",
+  );
 
   return (
     <article className="rounded-2xl border border-slate-200 bg-white p-5">
@@ -300,7 +304,7 @@ function CandidateCard({
           <div className="mb-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-xl bg-slate-50 p-3">
               <p className="text-xs text-slate-400">
-                Mandatory pass
+                Mandatory fit
               </p>
               <p className="mt-1 font-semibold">
                 {Math.round(
@@ -313,7 +317,7 @@ function CandidateCard({
 
             <div className="rounded-xl bg-slate-50 p-3">
               <p className="text-xs text-slate-400">
-                Preferred pass
+                Preferred fit
               </p>
               <p className="mt-1 font-semibold">
                 {Math.round(
@@ -340,7 +344,7 @@ function CandidateCard({
               <p className="mt-1 font-semibold">
                 {candidate.mandatory_failed
                   ? "Has critical gap"
-                  : "Compliant"}
+                  : needsVerification ? "Evidence needs review" : "No recorded mandatory gap"}
               </p>
             </div>
           </div>

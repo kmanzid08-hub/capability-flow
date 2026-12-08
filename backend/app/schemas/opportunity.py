@@ -253,3 +253,4 @@ class AnalysisResponse(AuditFields):
     extracted_summary: str | None
     error_message: str | None
     readiness_score: float | None
+    analysis_diagnostics: dict[str, object] | None = None

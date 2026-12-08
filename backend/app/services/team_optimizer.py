@@ -26,6 +26,60 @@ class TeamOption:
     mandatory_constraints_satisfied: bool
 
 
+def distinct_assignments(
+    role_sets: list[RoleCandidateSet], *, verified_only: bool = False,
+) -> list[TeamAssignment]:
+    """Maximum cardinality bipartite assignment over the retained candidate pool.
+
+    Alternating paths avoid counting one consultant twice, even when the same
+    consultant leads several role rankings. This measures coverage, not the
+    maximum-weight solution or satisfaction of collective constraints.
+    """
+    slots = [
+        (role.role_id, role.role_title, [
+            candidate for candidate in role.candidates
+            if not verified_only or (
+                not candidate.mandatory_failed and not candidate.mandatory_unverified
+            )
+        ])
+        for role in role_sets for _ in range(role.quantity)
+    ]
+    owners: dict[object, int] = {}
+    assigned: dict[int, CandidateEvaluation] = {}
+    for root in range(len(slots)):
+        queue = [root]
+        seen_slots = {root}
+        paths: dict[object, tuple[int, CandidateEvaluation]] = {}
+        found = False
+        for slot in queue:
+            for candidate in slots[slot][2]:
+                person_id = candidate.person.id
+                if person_id in paths:
+                    continue
+                paths[person_id] = (slot, candidate)
+                owner = owners.get(person_id)
+                if owner is None:
+                    while True:
+                        target_slot, target_candidate = paths[person_id]
+                        previous = assigned.get(target_slot)
+                        assigned[target_slot] = target_candidate
+                        owners[person_id] = target_slot
+                        if previous is None:
+                            break
+                        person_id = previous.person.id
+                    found = True
+                    break
+                if owner not in seen_slots:
+                    seen_slots.add(owner)
+                    queue.append(owner)
+            if found:
+                break
+    return [
+        TeamAssignment(slots[slot][0], slots[slot][1], candidate)
+        for slot, candidate in sorted(assigned.items())
+    ]
+
+
 class TeamOptimizer:
     """Bounded beam search for globally coherent team composition.
 
@@ -86,7 +140,7 @@ class TeamOptimizer:
                 ),
             )
             if not beam:
-                return []
+                break
 
         options = [
             TeamOption(
@@ -96,8 +150,32 @@ class TeamOptimizer:
             )
             for assignments, _, score_sum, failures, _ in beam
         ]
+        # Include a full distinct assignment if the bounded beam missed one.
+        # A verified-only witness also protects against candidate-depth pruning.
+        signatures = {
+            tuple(item.candidate.person.id for item in opt.assignments) for opt in options
+        }
+        for verified_only in (True, False):
+            witness = distinct_assignments(role_sets, verified_only=verified_only)
+            if len(witness) != len(slots):
+                continue
+            signature = tuple(item.candidate.person.id for item in witness)
+            if signature in signatures:
+                continue
+            signatures.add(signature)
+            options.append(TeamOption(
+                score=round(sum(item.candidate.score for item in witness) / len(witness), 2),
+                assignments=witness,
+                mandatory_constraints_satisfied=all(
+                    not item.candidate.mandatory_failed for item in witness
+                ),
+            ))
         options.sort(
-            key=lambda item: (item.mandatory_constraints_satisfied, item.score),
+            key=lambda item: (
+                item.mandatory_constraints_satisfied,
+                -sum(item.candidate.mandatory_unverified for item in item.assignments),
+                item.score,
+            ),
             reverse=True,
         )
         return options if max_options is None else options[:max_options]

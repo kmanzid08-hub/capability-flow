@@ -14,6 +14,7 @@ from app.core.partial_dates import normalize_partial_date
 from app.schemas.opportunity import ExtractedOpportunity
 from app.services.ai_fallback import AllAIProvidersUnavailable, FallbackAI
 from app.services.ai_provider_health import get_provider_health
+from app.services.source_grounding import staffing_context
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +203,7 @@ class GeminiRequirementExtractor:
         """
         self._providers_used = []
         source_text = source_text[: self.opportunity_settings.opportunity_max_source_characters]
+        self._staffing_context = staffing_context(source_text)
         chunks = self._chunk_source(source_text)
         results: list[ExtractedOpportunity] = []
         valid_cached = {
@@ -313,7 +315,7 @@ class GeminiRequirementExtractor:
             f"{chunk_note}\n"
             "Use concise labels and excerpts; omit optional null/default fields. "
             "Do not omit supported requirements to shorten the response.\n\n"
-            f"SOURCE:\n{source_text}"
+            f"{getattr(self, '_staffing_context', '')}\n\nSOURCE:\n{source_text}"
         )
         gemini_error: Exception | None = None
 
