@@ -1,0 +1,186 @@
+"""Conservative role reconciliation and source provenance checks.
+
+Only merge aliases supported by an explicit source heading. A slash or similar
+job title in model output alone is not evidence of a shared staffing slot.
+"""
+import re
+import unicodedata
+from dataclasses import dataclass
+
+from app.models.opportunity_enums import RequirementImportance
+from app.schemas.opportunity import ExtractedOpportunity, RequirementDraft, RoleDraft
+
+
+def source_key(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).casefold()
+    return " ".join(re.findall(r"\w+", value))
+
+
+def _heading(line: str) -> str:
+    line = re.sub(r"^\s*(?:\(\d+\)|\d+[.)]|[a-z][.)]|[-•])\s*", "", line, flags=re.I)
+    return source_key(line)
+
+
+def _aliases(title: str) -> set[str]:
+    return {source_key(part) for part in title.split("/") if source_key(part)}
+
+
+def _requirement_key(req: RequirementDraft) -> tuple[object, ...]:
+    return (
+        req.requirement_type,
+        req.importance,
+        source_key(req.normalized_value or req.label),
+        tuple(sorted(source_key(value) for value in (req.values or []))),
+        req.minimum_years,
+        req.minimum_count,
+        req.minimum_degree_level,
+        req.operator,
+        req.evidence_required,
+    )
+
+
+@dataclass(frozen=True)
+class SourceReview:
+    verified: int
+    missing_excerpt: int
+    unsupported_excerpt: int
+    mandatory_review: int
+    merged_roles: int
+    findings: list[str]
+
+    def as_json(self) -> dict[str, object]:
+        return {
+            "verified": self.verified,
+            "missing_excerpt": self.missing_excerpt,
+            "unsupported_excerpt": self.unsupported_excerpt,
+            "mandatory_review": self.mandatory_review,
+            "merged_roles": self.merged_roles,
+            "findings": self.findings,
+        }
+
+
+def reconcile_source_roles(
+    extracted: ExtractedOpportunity, source: str
+) -> tuple[ExtractedOpportunity, int]:
+    lines = [_heading(line) for line in source.splitlines() if line.strip()]
+    headings = set(lines)
+    # Explicit staffing section labels sometimes contain a role name, followed
+    # by the first actual position heading (e.g. "Key required experts: Team
+    # Leader", "Lead consultant"). Word's numbering may be absent in raw text.
+    header_pairs: set[tuple[str, str]] = set()
+    for index, line in enumerate(source.splitlines()):
+        match = re.match(
+            r"^\s*(?:\d+(?:\.\d+)*\.?\s*)?"
+            r"(?:key\s+(?:technical\s+)?(?:required\s+)?(?:experts|personnel)"
+            r"|(?:key\s+)?(?:technical\s+)?staffing requirements)"
+            r"\s*:\s*(.+?)\s*$",
+            line,
+            re.I,
+        )
+        if not match:
+            continue
+        tail = source_key(match.group(1))
+        # Look at the first actual named role only, not all later positions.
+        later = source.splitlines()[index + 1:index + 7]
+        for item in later:
+            key = _heading(item)
+            if not key or re.fullmatch(
+                r"(?:the )?(?:firm|company|firm or company|consultant|bidder)"
+                r" (?:should|shall|must) have",
+                key,
+            ):
+                continue
+            header_pairs.add((tail, key))
+            break
+
+    roles = list(extracted.roles)
+    consumed: set[int] = set()
+    merged: list[RoleDraft] = []
+    merge_count = 0
+    for i, role in enumerate(roles):
+        if i in consumed:
+            continue
+        # Prefer a composite role only when the document explicitly names the
+        # composite, or its two aliases are anchored to the staffing header.
+        parts = _aliases(role.title)
+        key = source_key(role.title)
+        if len(parts) != 2 or role.quantity != 1:
+            merged.append(role)
+            continue
+        exact_composite = key in headings
+        header_alias = any(a in parts and b in parts and a != b for a, b in header_pairs)
+        if not (exact_composite or header_alias):
+            merged.append(role)
+            continue
+        # Never merge two independently listed slots, numbered roles, or
+        # differently quantified roles.
+        if parts <= headings:
+            merged.append(role)
+            continue
+        duplicates = [
+            j for j, other in enumerate(roles)
+            if j != i and j not in consumed and other.quantity == 1
+            and source_key(other.title) in parts
+            and (
+                source_key(other.title) not in headings
+                or header_alias
+            )
+        ]
+        if not duplicates:
+            merged.append(role)
+            continue
+        requirements = list(role.requirements)
+        keys = {_requirement_key(req) for req in requirements}
+        for j in duplicates:
+            other = roles[j]
+            for req in other.requirements:
+                req_key = _requirement_key(req)
+                if req_key not in keys:
+                    requirements.append(req)
+                    keys.add(req_key)
+            consumed.add(j)
+        consumed.add(i)
+        merge_count += len(duplicates)
+        merged.append(role.model_copy(update={
+            "requirements": requirements,
+            "is_mandatory": role.is_mandatory or any(
+                roles[j].is_mandatory for j in duplicates
+            ),
+        }))
+    # A standalone alias might have preceded its composite in model output.
+    consumed_keys = {
+        source_key(roles[i].title) for i in consumed
+        if len(_aliases(roles[i].title)) == 1
+    }
+    merged = [
+        role for role in merged if source_key(role.title) not in consumed_keys
+    ]
+    return extracted.model_copy(update={"roles": merged}), merge_count
+
+
+def review_source_requirements(
+    extracted: ExtractedOpportunity, source: str, merged_roles: int = 0
+) -> SourceReview:
+    normalized = f" {source_key(source)} "
+    verified = missing = unsupported = mandatory_review = 0
+    findings: list[str] = []
+    rows = [
+        (role.title, req) for role in extracted.roles for req in role.requirements
+    ] + [("Team", req) for req in extracted.team_requirements]
+    for title, req in rows:
+        if req.importance == RequirementImportance.INFORMATIONAL:
+            continue
+        excerpt = source_key(req.source_excerpt or "")
+        if len(excerpt) >= 12 and f" {excerpt} " in normalized:
+            verified += 1
+            continue
+        if not excerpt:
+            missing += 1
+            reason = "No source excerpt"
+        else:
+            unsupported += 1
+            reason = "Excerpt not located verbatim in source"
+        if req.importance == RequirementImportance.MANDATORY:
+            mandatory_review += 1
+        findings.append(f"{title}: {reason} - {req.label}")
+    return SourceReview(verified, missing, unsupported, mandatory_review, merged_roles, findings)
