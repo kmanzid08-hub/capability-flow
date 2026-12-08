@@ -283,6 +283,48 @@ export type OpportunityAnalysis = {
   readiness_score: number | null;
   created_at: string;
   updated_at: string;
+  analysis_diagnostics?: {
+    source?: {
+      verified: number;
+      missing_excerpt: number;
+      unsupported_excerpt: number;
+      mandatory_review: number;
+      merged_roles: number;
+      findings: string[];
+    };
+    readiness?: {
+      method: string;
+      required_slots: number;
+      filled_slots: number;
+      verified_slots: number;
+      mandatory_team_conditions: number;
+      verified_team_conditions: number;
+      best_team_role_fit: number | null;
+      source_review_pending: boolean;
+      complete_team_found: boolean;
+      candidate_pool_limit_per_role: number;
+    };
+    retrieval?: {
+      enabled: boolean;
+      status: string;
+      mode: string;
+      profiles: number;
+      coverage?: {
+        records: number;
+        people: number;
+        embedded_records: number;
+        embedded_people: number;
+      };
+      roles: {
+        role: string;
+        mode: string;
+        baseline_top?: number;
+        retained?: number;
+        lexical_retained?: number;
+        retrieved?: number;
+      }[];
+    };
+  } | null;
 };
 
 export type OpportunityRequirement = {
