@@ -55,11 +55,21 @@ from app.services.requirement_normalization import (
     normalize_requirement_minimum_count,
     normalize_requirement_type,
 )
+from app.services.source_grounding import (
+    reconcile_source_roles,
+    review_source_requirements,
+)
 from app.services.source_ingestion import (
     OpportunitySourceIngestionService,
     SourceIngestionError,
 )
-from app.services.team_optimizer import RoleCandidateSet, TeamAssignment, TeamOptimizer, TeamOption
+from app.services.team_optimizer import (
+    RoleCandidateSet,
+    TeamAssignment,
+    TeamOptimizer,
+    TeamOption,
+    distinct_assignments,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -863,7 +873,10 @@ class OpportunityService:
                 analysis.model_name = extractor.model_name
             await self.session.commit()
             extracted = reconcile_explicit_staffing(extracted, source_text)
+            extracted, merged_roles = reconcile_source_roles(extracted, source_text)
+            source_review = review_source_requirements(extracted, source_text, merged_roles)
             await self._persist_extracted(opportunity, analysis, extracted)
+            self._save_diagnostic(analysis, "source", source_review.as_json())
 
             unresolved = [
                 role.title for role in extracted.roles
@@ -1023,6 +1036,17 @@ class OpportunityService:
             )
         await self.session.commit()
 
+    @staticmethod
+    def _save_diagnostic(
+        analysis: OpportunityAnalysis, key: str, data: dict[str, object],
+    ) -> None:
+        metadata = dict(analysis.extracted_metadata or {})
+        existing = metadata.get("_diagnostics")
+        diagnostics = dict(existing) if isinstance(existing, dict) else {}
+        diagnostics[key] = data
+        metadata["_diagnostics"] = diagnostics
+        analysis.extracted_metadata = metadata
+
     async def _run_matching(
         self, opportunity: Opportunity, analysis: OpportunityAnalysis,
         *, partial_review: bool = False,
@@ -1034,6 +1058,14 @@ class OpportunityService:
         await self.session.commit()
 
         rag_shadow_ready = False
+        rag_roles: list[dict[str, object]] = []
+        rag_report: dict[str, object] = {
+            "enabled": self.settings.rag_shadow_enabled,
+            "status": "disabled" if not self.settings.rag_shadow_enabled else "initializing",
+            "profiles": len(profiles),
+            "mode": "shadow",
+            "roles": rag_roles,
+        }
         embedding_key = self.settings.rag_embedding_api_key
         if not embedding_key and self.settings.rag_embedding_provider == "gemini":
             embedding_key = get_settings().gemini_api_key
@@ -1046,6 +1078,8 @@ class OpportunityService:
                     refreshed = await retriever.refresh(profiles)
                     await rag_session.commit()
                     rag_shadow_ready = True
+                    rag_report["status"] = "lexical"
+                    rag_report["index_updates"] = refreshed
                     if embedding_key:
                         try:
                             embedded = await asyncio.wait_for(
@@ -1058,24 +1092,32 @@ class OpportunityService:
                                 ),
                                 timeout=25.0,
                             )
+                            rag_report["embedding_updates"] = embedded
                             logger.info("RAG shadow embeddings updated: count=%s", embedded)
                         except Exception:
                             # An embedding quota failure must never prevent lexical
                             # shadow measurements or the deterministic matching run.
                             embedding_key = None
+                            rag_report["embedding_status"] = "unavailable"
                             logger.warning(
                                 "RAG embedding unavailable; using lexical shadow retrieval",
                                 exc_info=True,
                             )
+                    rag_report["coverage"] = await retriever.coverage(
+                        f"{self.settings.rag_embedding_provider}:{self.settings.rag_embedding_model}"
+                    )
                     logger.info(
                         "RAG shadow evidence index refreshed: organization=%s records=%s",
                         self.organization_id, refreshed,
                     )
             except Exception:
+                rag_report["status"] = "index_failed"
+                rag_shadow_ready = False
                 logger.exception("RAG shadow index failed; baseline matching remains active")
 
+        self._save_diagnostic(analysis, "retrieval", rag_report)
+        await self.session.commit()
         role_sets: list[RoleCandidateSet] = []
-        top_scores: list[float] = []
         best_unverified_by_role: dict[uuid.UUID, bool] = {}
         best_evaluation_by_role: dict[uuid.UUID, CandidateEvaluation] = {}
         requirements_by_role: dict[uuid.UUID, list[OpportunityRequirement]] = {}
@@ -1159,6 +1201,9 @@ class OpportunityService:
                                     "RAG query embedding unavailable; continuing lexically",
                                     exc_info=True,
                                 )
+                        lexical_hits = await retriever.retrieve(
+                            query, limit=self.settings.rag_shadow_limit,
+                        )
                         hits = await retriever.retrieve(
                             query,
                             limit=self.settings.rag_shadow_limit,
@@ -1174,6 +1219,25 @@ class OpportunityService:
                         found, total = summarize_shadow_recall(
                             baseline, {hit.person_id for hit in hits}
                         )
+                        lexical_found, _ = summarize_shadow_recall(
+                            baseline, {hit.person_id for hit in lexical_hits}
+                        )
+                        coverage = rag_report.get("coverage")
+                        vector_count = (
+                            coverage.get("embedded_records", 0)
+                            if isinstance(coverage, dict) else 0
+                        )
+                        semantic_used = embedding is not None and bool(vector_count)
+                        if semantic_used:
+                            rag_report["status"] = "hybrid"
+                        rag_roles.append({
+                            "role": role.title,
+                            "mode": "hybrid" if semantic_used else "lexical",
+                            "baseline_top": total,
+                            "retained": found,
+                            "lexical_retained": lexical_found,
+                            "retrieved": len(hits),
+                        })
                         logger.info(
                             "RAG shadow comparison: opportunity=%s role=%s "
                             "baseline_top=%s retrieved=%s recall=%s/%s",
@@ -1185,6 +1249,7 @@ class OpportunityService:
                             total,
                         )
                 except Exception:
+                    rag_roles.append({"role": role.title, "mode": "failed"})
                     logger.exception(
                         "RAG shadow retrieval failed: opportunity=%s role=%s",
                         opportunity.id, role.id,
@@ -1230,7 +1295,6 @@ class OpportunityService:
                     )
                 persisted.append((match, evaluation))
             if persisted:
-                top_scores.append(float(persisted[0][0].score))
                 best_evaluation_by_role[role.id] = persisted[0][1]
                 best_unverified_by_role[role.id] = persisted[0][1].mandatory_unverified
             role_sets.append(
@@ -1241,6 +1305,9 @@ class OpportunityService:
                     [item[1] for item in persisted],
                 )
             )
+            self._save_diagnostic(analysis, "retrieval", {
+                **rag_report, "roles": list(rag_roles),
+            })
             await self.session.commit()
 
         await self.session.commit()
@@ -1304,6 +1371,8 @@ class OpportunityService:
                 2
                 if not item[2] and not item[3] and item[1].fully_satisfied
                 else (1 if not item[2] and not item[1].confirmed_gap_labels else 0),
+                -len(item[2]) - len(item[1].confirmed_gap_labels),
+                -len(item[3]) - len(item[1].unverified_labels),
                 item[0].score,
             ),
             reverse=True,
@@ -1531,9 +1600,68 @@ class OpportunityService:
                     )
                 )
 
-        analysis.readiness_score = (
-            round(sum(top_scores) / len(top_scores), 2) if top_scores else 0.0
+        # Readiness measures verified mandatory role slots and collective
+        # conditions, not the average of independent role-fit rankings.
+        required_slots = sum(role.quantity for role in role_sets)
+        mandatory_team = sum(
+            req.importance == RequirementImportance.MANDATORY for req in team_requirements
         )
+        if assessed_options:
+            option, assessment, _, _ = assessed_options[0]
+            filled_slots = len(option.assignments)
+            verified_slots = sum(
+                not item.candidate.mandatory_failed and not item.candidate.mandatory_unverified
+                for item in option.assignments
+            )
+            verified_team = max(
+                0, mandatory_team - len(assessment.confirmed_gap_labels)
+                - len(assessment.unverified_labels),
+            )
+            team_fit: float | None = option.score
+        else:
+            filled_slots = len(await run_in_threadpool(distinct_assignments, role_sets))
+            verified_slots = len(await run_in_threadpool(
+                distinct_assignments, role_sets, verified_only=True,
+            ))
+            verified_team = 0
+            team_fit = None
+        denominator = required_slots + mandatory_team
+        readiness = (
+            round(100 * (verified_slots + verified_team) / denominator, 2)
+            if denominator else None
+        )
+        metadata = analysis.extracted_metadata or {}
+        diagnostics = metadata.get("_diagnostics")
+        source_review = diagnostics.get("source") if isinstance(diagnostics, dict) else None
+        source_pending = bool(
+            isinstance(source_review, dict) and source_review.get("mandatory_review")
+        )
+        analysis.readiness_score = None if source_pending else readiness
+        self._save_diagnostic(analysis, "readiness", {
+            "method": "verified_distinct_assignments_v1",
+            "required_slots": required_slots,
+            "filled_slots": filled_slots,
+            "verified_slots": verified_slots,
+            "mandatory_team_conditions": mandatory_team,
+            "verified_team_conditions": verified_team,
+            "best_team_role_fit": team_fit,
+            "source_review_pending": source_pending,
+            "candidate_pool_limit_per_role": candidate_limit,
+            "complete_team_found": bool(assessed_options),
+        })
+        if filled_slots < required_slots:
+            self.repo.add(CapabilityGap(
+                organization_id=self.organization_id,
+                opportunity_id=opportunity.id,
+                analysis_id=analysis.id,
+                role_id=None,
+                severity="critical",
+                label="Insufficient distinct consultants for the complete team",
+                recommendation=(
+                    f"Only {filled_slots} of {required_slots} slots can be assigned to "
+                    "different consultants in the retained candidate pool. Review staffing."
+                ),
+            ))
         await self.session.commit()
 
     def _assess_team_constraints(
