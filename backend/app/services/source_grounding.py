@@ -68,7 +68,8 @@ def reconcile_source_roles(
     # by the first actual position heading (e.g. "Key required experts: Team
     # Leader", "Lead consultant"). Word's numbering may be absent in raw text.
     header_pairs: set[tuple[str, str]] = set()
-    for index, line in enumerate(source.splitlines()):
+    source_lines = source.splitlines()
+    for index, line in enumerate(source_lines):
         match = re.match(
             r"^\s*(?:\d+(?:\.\d+)*\.?\s*)?"
             r"(?:key\s+(?:technical\s+)?(?:required\s+)?(?:experts|personnel)"
@@ -81,7 +82,7 @@ def reconcile_source_roles(
             continue
         tail = source_key(match.group(1))
         # Look at the first actual named role only, not all later positions.
-        later = source.splitlines()[index + 1:index + 7]
+        later = source_lines[index + 1:index + 7]
         for item in later:
             key = _heading(item)
             if not key or re.fullmatch(
@@ -95,7 +96,7 @@ def reconcile_source_roles(
 
     roles = list(extracted.roles)
     consumed: set[int] = set()
-    merged: list[RoleDraft] = []
+    replacements: dict[int, RoleDraft] = {}
     merge_count = 0
     for i, role in enumerate(roles):
         if i in consumed:
@@ -105,29 +106,22 @@ def reconcile_source_roles(
         parts = _aliases(role.title)
         key = source_key(role.title)
         if len(parts) != 2 or role.quantity != 1:
-            merged.append(role)
             continue
         exact_composite = key in headings
         header_alias = any(a in parts and b in parts and a != b for a, b in header_pairs)
         if not (exact_composite or header_alias):
-            merged.append(role)
             continue
-        # Never merge two independently listed slots, numbered roles, or
+        # Never merge independently listed slots, numbered roles, or
         # differently quantified roles.
         if parts <= headings:
-            merged.append(role)
             continue
         duplicates = [
             j for j, other in enumerate(roles)
-            if j != i and j not in consumed and other.quantity == 1
+            if j != i and j not in consumed and j not in replacements and other.quantity == 1
             and source_key(other.title) in parts
-            and (
-                source_key(other.title) not in headings
-                or header_alias
-            )
+            and (source_key(other.title) not in headings or header_alias)
         ]
         if not duplicates:
-            merged.append(role)
             continue
         requirements = list(role.requirements)
         keys = {_requirement_key(req) for req in requirements}
@@ -139,22 +133,14 @@ def reconcile_source_roles(
                     requirements.append(req)
                     keys.add(req_key)
             consumed.add(j)
-        consumed.add(i)
         merge_count += len(duplicates)
-        merged.append(role.model_copy(update={
+        replacements[i] = role.model_copy(update={
             "requirements": requirements,
             "is_mandatory": role.is_mandatory or any(
                 roles[j].is_mandatory for j in duplicates
             ),
-        }))
-    # A standalone alias might have preceded its composite in model output.
-    consumed_keys = {
-        source_key(roles[i].title) for i in consumed
-        if len(_aliases(roles[i].title)) == 1
-    }
-    merged = [
-        role for role in merged if source_key(role.title) not in consumed_keys
-    ]
+        })
+    merged = [replacements.get(i, role) for i, role in enumerate(roles) if i not in consumed]
     return extracted.model_copy(update={"roles": merged}), merge_count
 
 
