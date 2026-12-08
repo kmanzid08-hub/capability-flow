@@ -8,7 +8,12 @@ import unicodedata
 from dataclasses import dataclass
 
 from app.models.opportunity_enums import RequirementImportance
-from app.schemas.opportunity import ExtractedOpportunity, RequirementDraft, RoleDraft
+from app.schemas.opportunity import (
+    ExtractedOpportunity,
+    RequirementDraft,
+    RoleDraft,
+    TeamRequirementDraft,
+)
 
 
 def source_key(value: str) -> str:
@@ -30,6 +35,7 @@ def _requirement_key(req: RequirementDraft) -> tuple[object, ...]:
         req.requirement_type,
         req.importance,
         source_key(req.normalized_value or req.label),
+        source_key(req.label),
         tuple(sorted(source_key(value) for value in (req.values or []))),
         req.minimum_years,
         req.minimum_count,
@@ -144,6 +150,31 @@ def reconcile_source_roles(
     return extracted.model_copy(update={"roles": merged}), merge_count
 
 
+SOURCE_REVIEW_PREFIX = "[Source verification] "
+
+
+def requirement_source_issue(
+    req: RequirementDraft | TeamRequirementDraft, normalized_source: str,
+) -> str | None:
+    """Check quotation presence and explicit numeric years, not semantic entailment."""
+    excerpt = source_key(req.source_excerpt or "")
+    if not excerpt:
+        return "No source excerpt"
+    if len(excerpt) < 8 or f" {excerpt} " not in normalized_source:
+        return "Excerpt not located verbatim in source"
+    if req.minimum_years is not None:
+        raw = req.source_excerpt or ""
+        years = {
+            float(match.group(1))
+            for match in re.finditer(r"\b(\d+(?:\.\d+)?)\s*\)?\s*\+?\s*years?\b", raw, re.I)
+        }
+        if years and req.minimum_years not in years:
+            return "Extracted minimum years differs from the quoted source"
+        if not years:
+            return "Minimum years not established by the quoted source"
+    return None
+
+
 def review_source_requirements(
     extracted: ExtractedOpportunity, source: str, merged_roles: int = 0
 ) -> SourceReview:
@@ -156,16 +187,14 @@ def review_source_requirements(
     for title, req in rows:
         if req.importance == RequirementImportance.INFORMATIONAL:
             continue
-        excerpt = source_key(req.source_excerpt or "")
-        if len(excerpt) >= 12 and f" {excerpt} " in normalized:
+        reason = requirement_source_issue(req, normalized)
+        if reason is None:
             verified += 1
             continue
-        if not excerpt:
+        if not req.source_excerpt:
             missing += 1
-            reason = "No source excerpt"
         else:
             unsupported += 1
-            reason = "Excerpt not located verbatim in source"
         if req.importance == RequirementImportance.MANDATORY:
             mandatory_review += 1
         findings.append(f"{title}: {reason} - {req.label}")
