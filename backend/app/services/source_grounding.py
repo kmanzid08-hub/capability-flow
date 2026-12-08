@@ -26,6 +26,88 @@ def _heading(line: str) -> str:
     return source_key(line)
 
 
+_STAFFING_HEADER = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)*\.?\s*)?"
+    r"(?:key\s+(?:technical\s+)?(?:required\s+)?(?:experts|personnel)"
+    r"|(?:key\s+)?(?:technical\s+)?staffing requirements)"
+    r"\s*(?::\s*(.*?))?\s*$",
+    re.I,
+)
+_QUALIFICATION_LINE = re.compile(
+    r"^(?:qualifications?\s*:|experience\s*:|"
+    r"(?:the\s+.{1,100}?\s+)?(?:must|should|shall)\b|"
+    r"(?:minimum|at least|more than|over)\b|\d+\+?\s+years\b|"
+    r"(?:bachelor|master|degree|diploma)\b)",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class StaffingHeading:
+    title: str
+    body: str
+
+
+def staffing_headings(source: str) -> tuple[StaffingHeading, ...]:
+    """Recognize explicit key-expert sections, including DOCX lost numbering.
+
+    Require at least two distinct title-like lines immediately followed by
+    qualifications. This is a conservative structural hint, not a claim that
+    all other procurement formats have no staffing schedule.
+    """
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    schedules: list[tuple[StaffingHeading, ...]] = []
+    for index, line in enumerate(lines):
+        if not _STAFFING_HEADER.fullmatch(line):
+            continue
+        section = lines[index + 1:index + 100]
+        positions: list[tuple[int, str]] = []
+        for i, raw in enumerate(section[:-1]):
+            # Stop at a new numbered major section or an explicit new section.
+            if re.match(r"^\d+\.\d*\.?\s+\S", raw) or _STAFFING_HEADER.fullmatch(raw):
+                break
+            title = re.sub(r"^\s*(?:\(\d+\)|\d+[.)])\s*", "", raw).strip()
+            if (
+                1 <= len(title.split()) <= 12
+                and len(title) <= 140
+                and not title.endswith((":", ".", ";", "?"))
+                and not _QUALIFICATION_LINE.match(title)
+                and not re.search(r"\b(?:must|shall|should|have|has|will)\b", title, re.I)
+                and re.fullmatch(r"[\w /,&()'-]+", title)
+                and _QUALIFICATION_LINE.match(section[i + 1].lstrip("-• "))
+            ):
+                positions.append((i, title))
+        if len(positions) < 2:
+            continue
+        if len({source_key(title) for _, title in positions}) != len(positions):
+            continue
+        schedules.append(tuple(
+            StaffingHeading(title, "\n".join(section[start + 1:end]))
+            for (start, title), end in zip(
+                positions, [i for i, _ in positions[1:]] + [len(section)], strict=True
+            )
+        ))
+    if not schedules:
+        return ()
+    first = schedules[0]
+    if any(
+        [source_key(item.title) for item in schedule] != [
+            source_key(item.title) for item in first
+        ] for schedule in schedules[1:]
+    ):
+        return ()
+    return first
+
+
+def staffing_context(source: str) -> str:
+    headings = staffing_headings(source)
+    if not headings:
+        return ""
+    return "Explicit key-expert headings found in the full source: " + "; ".join(
+        item.title for item in headings
+    ) + ". These are context only; extract qualifications only from this chunk."
+
+
 def _aliases(title: str) -> set[str]:
     return {source_key(part) for part in title.split("/") if source_key(part)}
 
@@ -52,6 +134,8 @@ class SourceReview:
     unsupported_excerpt: int
     mandatory_review: int
     merged_roles: int
+    expected_role_headings: list[str]
+    missing_role_headings: list[str]
     findings: list[str]
 
     def as_json(self) -> dict[str, object]:
@@ -61,6 +145,8 @@ class SourceReview:
             "unsupported_excerpt": self.unsupported_excerpt,
             "mandatory_review": self.mandatory_review,
             "merged_roles": self.merged_roles,
+            "expected_role_headings": self.expected_role_headings,
+            "missing_role_headings": self.missing_role_headings,
             "findings": self.findings,
         }
 
@@ -198,4 +284,16 @@ def review_source_requirements(
         if req.importance == RequirementImportance.MANDATORY:
             mandatory_review += 1
         findings.append(f"{title}: {reason} - {req.label}")
-    return SourceReview(verified, missing, unsupported, mandatory_review, merged_roles, findings)
+    expected = [item.title for item in staffing_headings(source)]
+    extracted_keys = {source_key(role.title) for role in extracted.roles}
+    missing_roles = [
+        title for title in expected
+        if source_key(title) not in extracted_keys and not any(
+            source_key(title) in _aliases(role.title) for role in extracted.roles
+        )
+    ]
+    findings.extend(f"Explicit staffing heading not extracted: {title}" for title in missing_roles)
+    return SourceReview(
+        verified, missing, unsupported, mandatory_review, merged_roles,
+        expected, missing_roles, findings,
+    )
