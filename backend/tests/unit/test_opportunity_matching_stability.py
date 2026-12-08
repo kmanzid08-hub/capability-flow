@@ -3,7 +3,7 @@ from typing import cast
 
 from app.services.matching import CandidateEvaluation
 from app.services.opportunities import _retain_top_candidate_evaluations
-from app.services.team_optimizer import RoleCandidateSet, TeamOptimizer
+from app.services.team_optimizer import RoleCandidateSet, TeamOptimizer, distinct_assignments
 
 
 def _evaluation(
@@ -82,3 +82,28 @@ def test_team_optimizer_still_returns_best_distinct_team() -> None:
     assert len(options) == 1
     assert [assignment.candidate.person.id for assignment in options[0].assignments] == [2, 1]
     assert options[0].score == 94.5
+
+
+def test_distinct_coverage_never_counts_the_same_person_twice() -> None:
+    candidate = _evaluation(1, 99)
+    roles = [
+        RoleCandidateSet("a", "Role A", 1, [candidate]),
+        RoleCandidateSet("b", "Role B", 1, [candidate]),
+    ]
+    assert len(distinct_assignments(roles)) == 1
+    assert TeamOptimizer().build(roles) == []
+
+
+def test_distinct_coverage_finds_alternating_path_and_excludes_unverified() -> None:
+    one = _evaluation(1, 99)
+    two = _evaluation(2, 75)
+    unknown = _evaluation(3, 100, mandatory_unverified=True)
+    roles = [
+        RoleCandidateSet("a", "Role A", 1, [one, two]),
+        RoleCandidateSet("b", "Role B", 1, [one]),
+        RoleCandidateSet("c", "Role C", 1, [unknown]),
+    ]
+    assert len(distinct_assignments(roles)) == 3
+    verified = distinct_assignments(roles, verified_only=True)
+    assert len(verified) == 2
+    assert {item.candidate.person.id for item in verified} == {1, 2}
