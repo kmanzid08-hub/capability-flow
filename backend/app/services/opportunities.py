@@ -885,7 +885,7 @@ class OpportunityService:
                     for req in role.requirements
                 )
             ]
-            partial_review = bool(unresolved)
+            partial_review = bool(unresolved or source_review.missing_role_headings)
             has_assessable_requirements = len(unresolved) < len(extracted.roles)
 
             if not extracted.roles or not has_assessable_requirements:
@@ -916,7 +916,7 @@ class OpportunityService:
                 analysis.error_message = (
                     "Matching is limited to roles with extracted qualifications. "
                     "Review missing requirements for: "
-                    + "; ".join(unresolved)
+                    + "; ".join([*unresolved, *source_review.missing_role_headings])
                     + ". Full team recommendations and readiness remain unverified."
                 )
                 analysis.readiness_score = None
@@ -1634,7 +1634,7 @@ class OpportunityService:
         diagnostics = metadata.get("_diagnostics")
         source_review = diagnostics.get("source") if isinstance(diagnostics, dict) else None
         source_pending = bool(
-            isinstance(source_review, dict) and source_review.get("mandatory_review")
+            isinstance(source_review, dict) and (source_review.get("mandatory_review") or source_review.get("missing_role_headings"))
         )
         analysis.readiness_score = None if source_pending else readiness
         self._save_diagnostic(analysis, "readiness", {
