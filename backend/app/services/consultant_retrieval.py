@@ -146,6 +146,27 @@ class ConsultantEvidenceRetriever:
                 )
         return count
 
+    async def coverage(self, model_id: str) -> dict[str, int]:
+        result = await self.session.execute(
+            text(
+                "SELECT count(*) AS records, count(DISTINCT e.person_id) AS people, "
+                "count(*) FILTER (WHERE e.embedding IS NOT NULL "
+                "AND e.embedding_model=:model) AS embedded_records, "
+                "count(DISTINCT e.person_id) FILTER (WHERE e.embedding IS NOT NULL "
+                "AND e.embedding_model=:model) AS embedded_people "
+                "FROM consultant_evidence_index e JOIN people p "
+                "ON p.id=e.person_id AND p.organization_id=e.organization_id "
+                "WHERE e.organization_id=:org AND p.profile_status != 'ARCHIVED'"
+            ),
+            {"org": self.organization_id, "model": model_id},
+        )
+        row = result.one()
+        return {
+            "records": int(row.records), "people": int(row.people),
+            "embedded_records": int(row.embedded_records),
+            "embedded_people": int(row.embedded_people),
+        }
+
     @staticmethod
     async def _embeddings(
         texts: list[str],
@@ -200,11 +221,12 @@ class ConsultantEvidenceRetriever:
         model_id = f"{provider}:{model}"
         result = await self.session.execute(
             text(
-                "SELECT person_id, evidence_type, evidence_id, content "
-                "FROM consultant_evidence_index "
-                "WHERE organization_id=:org "
-                "AND (embedding IS NULL OR embedding_model != :model) "
-                "ORDER BY person_id, evidence_type, evidence_id "
+                "SELECT e.person_id, e.evidence_type, e.evidence_id, e.content, e.content_hash "
+                "FROM consultant_evidence_index e JOIN people p "
+                "ON p.id=e.person_id AND p.organization_id=e.organization_id "
+                "WHERE e.organization_id=:org AND p.profile_status != 'ARCHIVED' "
+                "AND (e.embedding IS NULL OR e.embedding_model IS DISTINCT FROM :model) "
+                "ORDER BY e.person_id, e.evidence_type, e.evidence_id "
                 "LIMIT :limit"
             ),
             {
@@ -227,22 +249,25 @@ class ConsultantEvidenceRetriever:
             )
             for item, vector in zip(batch, vectors, strict=True):
                 literal = "[" + ",".join(str(value) for value in vector) + "]"
-                await self.session.execute(
+                updated = await self.session.execute(
                     text(
                         "UPDATE consultant_evidence_index "
                         "SET embedding=CAST(:embedding AS vector), "
                         "embedding_model=:model, updated_at=now() "
                         "WHERE organization_id=:org AND person_id=:person "
                         "AND evidence_type=:kind AND evidence_id=:evidence "
-                        "AND (embedding IS NULL OR embedding_model != :model)"
+                        "AND content_hash=:digest "
+                        "AND (embedding IS NULL OR embedding_model IS DISTINCT FROM :model) "
+                        "RETURNING evidence_id"
                     ),
                     {
                         "org": self.organization_id, "person": item.person_id,
                         "kind": item.evidence_type, "evidence": item.evidence_id,
-                        "model": model_id, "embedding": literal,
+                        "model": model_id, "embedding": literal, "digest": item.content_hash,
                     },
                 )
-                completed += 1
+                if updated.first() is not None:
+                    completed += 1
             await self.session.commit()
         return completed
 
