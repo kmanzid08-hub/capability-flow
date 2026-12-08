@@ -481,14 +481,14 @@ export function OpportunityPage() {
               />
               Re-analyze
             </button>
-            {analysis?.status === "needs_review" && roles.length > 0 && (
+            {analysis && ["complete", "needs_review"].includes(analysis.status) && roles.length > 0 && (
                 <button
                   type="button"
                   disabled={reanalyze.isPending || !canWrite}
                   onClick={() => reanalyze.mutate(analysis.version)}
                   className="cf-button cf-button-secondary"
                 >
-                  Match available roles
+                  Refresh matching
                 </button>
               )}
           </div>
@@ -588,7 +588,7 @@ export function OpportunityPage() {
                       score={
                         analysis.readiness_score
                       }
-                      label="Company readiness"
+                      label={analysis.analysis_diagnostics?.readiness ? "Verified readiness" : "Legacy role-fit estimate"}
                     />
 
                     <div className="rounded-2xl border border-slate-200 bg-white p-5">
