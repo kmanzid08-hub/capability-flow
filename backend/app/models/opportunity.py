@@ -158,6 +158,12 @@ class OpportunityAnalysis(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
+    @property
+    def analysis_diagnostics(self) -> dict[str, object] | None:
+        value = (self.extracted_metadata or {}).get("_diagnostics")
+        return value if isinstance(value, dict) else None
+
+
 class OpportunityRole(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "opportunity_roles"
     __table_args__ = (
