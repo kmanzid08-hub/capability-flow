@@ -221,12 +221,22 @@ class ConsultantEvidenceRetriever:
         model_id = f"{provider}:{model}"
         result = await self.session.execute(
             text(
-                "SELECT e.person_id, e.evidence_type, e.evidence_id, e.content, e.content_hash "
+                "WITH coverage AS ("
+                "SELECT e.person_id, count(*) FILTER (WHERE e.embedding IS NOT NULL "
+                "AND e.embedding_model=:model) AS done "
+                "FROM consultant_evidence_index e "
+                "WHERE e.organization_id=:org GROUP BY e.person_id"
+                "), pending AS ("
+                "SELECT e.person_id, e.evidence_type, e.evidence_id, e.content, e.content_hash, "
+                "coverage.done, row_number() OVER (PARTITION BY e.person_id "
+                "ORDER BY e.evidence_type, e.evidence_id) AS pending_rank "
                 "FROM consultant_evidence_index e JOIN people p "
                 "ON p.id=e.person_id AND p.organization_id=e.organization_id "
+                "JOIN coverage ON coverage.person_id=e.person_id "
                 "WHERE e.organization_id=:org AND p.profile_status != 'ARCHIVED' "
-                "AND (e.embedding IS NULL OR e.embedding_model IS DISTINCT FROM :model) "
-                "ORDER BY e.person_id, e.evidence_type, e.evidence_id "
+                "AND (e.embedding IS NULL OR e.embedding_model IS DISTINCT FROM :model)"
+                ") SELECT person_id, evidence_type, evidence_id, content, content_hash "
+                "FROM pending ORDER BY done + pending_rank, person_id, evidence_id "
                 "LIMIT :limit"
             ),
             {
@@ -257,6 +267,9 @@ class ConsultantEvidenceRetriever:
                         "WHERE organization_id=:org AND person_id=:person "
                         "AND evidence_type=:kind AND evidence_id=:evidence "
                         "AND content_hash=:digest "
+                        "AND EXISTS (SELECT 1 FROM people p "
+                        "WHERE p.id=:person AND p.organization_id=:org "
+                        "AND p.profile_status != 'ARCHIVED') "
                         "AND (embedding IS NULL OR embedding_model IS DISTINCT FROM :model) "
                         "RETURNING evidence_id"
                     ),
