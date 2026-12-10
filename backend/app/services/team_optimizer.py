@@ -1,6 +1,8 @@
+from collections.abc import Iterable
 from dataclasses import dataclass
 from heapq import nlargest
 
+from app.models.opportunity_enums import MatchStatus
 from app.services.matching import CandidateEvaluation
 
 
@@ -77,6 +79,34 @@ def distinct_assignments(
     return [
         TeamAssignment(slots[slot][0], slots[slot][1], candidate)
         for slot, candidate in sorted(assigned.items())
+    ]
+
+
+def has_positive_role_evidence(candidate: CandidateEvaluation) -> bool:
+    """Do not treat unverified generic evidence or a numerical fit as eligibility."""
+    return any(
+        result.evidence and result.status in {MatchStatus.MATCHED, MatchStatus.PARTIAL}
+        for result in candidate.requirement_results.values()
+    )
+
+
+def staffing_class(candidate: CandidateEvaluation) -> str:
+    if not has_positive_role_evidence(candidate):
+        return "unsupported"
+    if candidate.mandatory_failed:
+        return "partial"
+    if candidate.mandatory_unverified:
+        return "verification"
+    return "qualified"
+
+
+def credible_role_sets(role_sets: list[RoleCandidateSet]) -> list[RoleCandidateSet]:
+    return [
+        RoleCandidateSet(role.role_id, role.role_title, role.quantity, [
+            candidate for candidate in role.candidates
+            if staffing_class(candidate) in {"qualified", "verification"}
+        ])
+        for role in role_sets
     ]
 
 
@@ -179,3 +209,75 @@ class TeamOptimizer:
             reverse=True,
         )
         return options if max_options is None else options[:max_options]
+
+    def build_credible(
+        self, role_sets: list[RoleCandidateSet], max_options: int | None = 3,
+    ) -> list[TeamOption]:
+        """Construct evidence-supported partial or complete teams, allowing vacancies.
+
+        Never assign a candidate with a mandatory gap or no positive role evidence.
+        Keep partial candidates in the separate role rankings, not the staffing plan.
+        """
+        eligible = credible_role_sets(role_sets)
+        slots = [
+            (role.role_id, role.role_title, role.candidates[: self.candidate_depth])
+            for role in eligible for _ in range(role.quantity)
+        ]
+        if not slots:
+            return []
+        beam: list[tuple[list[TeamAssignment], set[object], int, float]] = [
+            ([], set(), 0, 0.0)
+        ]
+        for role_id, title, candidates in slots:
+            def expansions() -> Iterable[
+                tuple[list[TeamAssignment], set[object], int, float]
+            ]:
+                for assignments, used, verified, score in beam:
+                    yield assignments, used, verified, score
+                    for candidate in candidates:
+                        if candidate.person.id in used:
+                            continue
+                        yield (
+                            [*assignments, TeamAssignment(role_id, title, candidate)],
+                            {*used, candidate.person.id},
+                            verified + int(not candidate.mandatory_unverified),
+                            score + candidate.score,
+                        )
+
+            beam = nlargest(
+                self.beam_width, expansions(),
+                key=lambda item: (item[2], len(item[0]), item[3]),
+            )
+
+        # Exact cardinality witnesses protect against beam depth truncation.
+        witnesses = [
+            distinct_assignments(eligible, verified_only=True),
+            distinct_assignments(eligible),
+        ]
+        for witness in witnesses:
+            beam.append((
+                witness,
+                {item.candidate.person.id for item in witness},
+                sum(not item.candidate.mandatory_unverified for item in witness),
+                sum(item.candidate.score for item in witness),
+            ))
+        beam.sort(key=lambda item: (item[2], len(item[0]), item[3]), reverse=True)
+        options: list[TeamOption] = []
+        seen: set[tuple[tuple[str, str], ...]] = set()
+        for assignments, _, verified, score in beam:
+            if not assignments:
+                continue
+            signature = tuple(sorted(
+                (str(item.role_id), str(item.candidate.person.id)) for item in assignments
+            ))
+            if signature in seen:
+                continue
+            seen.add(signature)
+            options.append(TeamOption(
+                score=round(score / len(assignments), 2),
+                assignments=assignments,
+                mandatory_constraints_satisfied=verified == len(slots),
+            ))
+            if max_options is not None and len(options) >= max_options:
+                break
+        return options
