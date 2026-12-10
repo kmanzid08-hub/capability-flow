@@ -4,7 +4,8 @@ from typing import Any
 from app.models.opportunity_enums import RequirementType
 
 _RELATED_SUFFIX_RE = re.compile(
-    r"(?:,?\s*(?:or|and)\s+)?(?:a\s+)?(?:closely\s+)?(?:other\s+)?(?:related|relevant|equivalent)\s+"
+    r"(?:,?\s*(?:or|and)\s+)?(?:a\s+)?(?:closely\s+)?(?:other\s+)?"
+    r"(?:related|relevant|equivalent)\s+"
     r"(?:field|discipline|subject|area)(?:s)?\.?$",
     re.IGNORECASE,
 )
