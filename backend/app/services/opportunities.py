@@ -41,7 +41,11 @@ from app.models.opportunity_enums import (
 from app.repositories.opportunities import OpportunityRepository
 from app.schemas.opportunity import ExtractedOpportunity, OpportunityCreate, OpportunityUpdate
 from app.services.ai_jobs import AIJobService
-from app.services.consultant_retrieval import ConsultantEvidenceRetriever, summarize_shadow_recall
+from app.services.consultant_retrieval import (
+    ConsultantEvidenceRetriever,
+    shortlist_metrics,
+    summarize_shadow_recall,
+)
 from app.services.explicit_staffing import reconcile_explicit_staffing
 from app.services.matching import CandidateEvaluation, MatchingEngine, PersonProfile
 from app.services.opportunity_metadata import suggest_metadata
@@ -1087,6 +1091,7 @@ class OpportunityService:
                     await rag_session.commit()
                     rag_shadow_ready = True
                     rag_report["status"] = "lexical"
+                    rag_report["independently_labeled"] = False
                     rag_report["index_updates"] = refreshed
                     rag_report["backfill_mode"] = (
                         "independent" if self.settings.independent_backfill_enabled
@@ -1100,7 +1105,9 @@ class OpportunityService:
                                     model=self.settings.rag_embedding_model,
                                     provider=self.settings.rag_embedding_provider,
                                     batch_size=self.settings.rag_embedding_batch_size,
-                                    max_batches=self.settings.rag_embedding_max_batches_per_analysis,
+                                    max_batches=(
+                                        self.settings.rag_embedding_max_batches_per_analysis
+                                    ),
                                 ),
                                 timeout=25.0,
                             )
@@ -1116,7 +1123,8 @@ class OpportunityService:
                                 exc_info=True,
                             )
                     rag_report["coverage"] = await retriever.coverage(
-                        f"{self.settings.rag_embedding_provider}:{self.settings.rag_embedding_model}"
+                        f"{self.settings.rag_embedding_provider}:"
+                        f"{self.settings.rag_embedding_model}"
                     )
                     logger.info(
                         "RAG shadow evidence index refreshed: organization=%s records=%s",
@@ -1130,6 +1138,7 @@ class OpportunityService:
         self._save_diagnostic(analysis, "retrieval", rag_report)
         await self.session.commit()
         role_sets: list[RoleCandidateSet] = []
+        role_candidate_counts: list[dict[str, object]] = []
         best_unverified_by_role: dict[uuid.UUID, bool] = {}
         best_evaluation_by_role: dict[uuid.UUID, CandidateEvaluation] = {}
         requirements_by_role: dict[uuid.UUID, list[OpportunityRequirement]] = {}
@@ -1173,6 +1182,14 @@ class OpportunityService:
                     await asyncio.sleep(0)
 
             _retain_top_candidate_evaluations(evaluations, candidate_limit)
+            role_candidate_counts.append({
+                "role": role.title,
+                "quantity": role.quantity,
+                **{
+                    state: sum(staffing_class(e) == state for e in evaluations)
+                    for state in ("qualified", "verification", "partial", "unsupported")
+                },
+            })
             if rag_shadow_ready:
                 try:
                     query = " ".join(
@@ -1242,6 +1259,10 @@ class OpportunityService:
                         semantic_used = embedding is not None and bool(vector_count)
                         if semantic_used:
                             rag_report["status"] = "hybrid"
+                        eligible_ids = {
+                            evaluation.person.id for evaluation in evaluations
+                            if staffing_class(evaluation) == "qualified"
+                        }
                         rag_roles.append({
                             "role": role.title,
                             "mode": "hybrid" if semantic_used else "lexical",
@@ -1249,6 +1270,16 @@ class OpportunityService:
                             "retained": found,
                             "lexical_retained": lexical_found,
                             "retrieved": len(hits),
+                            "shortlists": shortlist_metrics(
+                                baseline,
+                                [hit.person_id for hit in lexical_hits],
+                                [hit.person_id for hit in hits],
+                                eligible=eligible_ids,
+                                cutoffs=tuple(
+                                    k for k in (10, 25, 50)
+                                    if k <= self.settings.rag_shadow_limit
+                                ),
+                            ),
                         })
                         logger.info(
                             "RAG shadow comparison: opportunity=%s role=%s "
@@ -1321,6 +1352,9 @@ class OpportunityService:
             })
             await self.session.commit()
 
+        self._save_diagnostic(analysis, "candidate_review", {
+            "roles": role_candidate_counts,
+        })
         await self.session.commit()
         if partial_review:
             # Do not produce a complete team or company readiness from an
@@ -1443,6 +1477,16 @@ class OpportunityService:
                     break
         assessed_options = diversified
 
+        current_diagnostics = (analysis.extracted_metadata or {}).get("_diagnostics")
+        source_report = (
+            current_diagnostics.get("source") if isinstance(current_diagnostics, dict) else None
+        )
+        source_review_required = bool(
+            isinstance(source_report, dict)
+            and (
+                source_report.get("mandatory_review") or source_report.get("missing_role_headings")
+            )
+        )
         best_team_assessment: TeamConstraintAssessment | None = None
         for index, (
             option,
@@ -1460,6 +1504,7 @@ class OpportunityService:
             compliant = (
                 full_team and option.mandatory_constraints_satisfied
                 and team_assessment.fully_satisfied and not role_unverified
+                and not source_review_required
             )
             explanation = (
                 f"{len(option.assignments)} of {required_slots} positions filled with "
@@ -1473,6 +1518,8 @@ class OpportunityService:
                 explanation += " Mandatory evidence needs verification: " + "; ".join(
                     verification_issues
                 ) + "."
+            if source_review_required:
+                explanation += " Mandatory source requirements still need verification."
             if compliant:
                 explanation += " All extracted mandatory role and team requirements confirmed."
             else:
@@ -1666,6 +1713,7 @@ class OpportunityService:
             "best_team_role_fit": team_fit,
             "source_review_pending": source_pending,
             "candidate_pool_limit_per_role": candidate_limit,
+            "candidate_counts": role_candidate_counts,
             "complete_team_found": filled_slots == required_slots and required_slots > 0,
         })
         if filled_slots < required_slots:
