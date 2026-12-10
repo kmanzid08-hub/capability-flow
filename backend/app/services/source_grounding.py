@@ -297,3 +297,40 @@ def review_source_requirements(
         verified, missing, unsupported, mandatory_review, merged_roles,
         expected, missing_roles, findings,
     )
+
+
+def reconcile_preferred_requirements(
+    extracted: ExtractedOpportunity, source: str,
+) -> tuple[ExtractedOpportunity, int]:
+    """Correct explicit preference wording; never weaken an ambiguous clause.
+
+    A minimum degree in a preferred clause (e.g. "should ideally have at
+    least a Master's") describes the preferred level, not a mandatory gate.
+    Mixed mandatory/preferred excerpts are deliberately left unchanged.
+    """
+    source_normal = f" {source_key(source)} "
+    corrected = 0
+    roles: list[RoleDraft] = []
+    for role in extracted.roles:
+        requirements: list[RequirementDraft] = []
+        for req in role.requirements:
+            raw = req.source_excerpt or ""
+            quoted = source_key(raw)
+            explicit_ideal = bool(re.search(
+                r"\b(?:should|would) ideally (?:have|hold|possess)\b", quoted,
+            ))
+            hard_words = bool(re.search(
+                r"\b(?:must|shall|required|mandatory|compulsory)\b", quoted,
+            ))
+            if (
+                req.importance == RequirementImportance.MANDATORY
+                and len(quoted) >= 12 and f" {quoted} " in source_normal
+                and explicit_ideal and not hard_words
+                and req.requirement_type.value == "education"
+                and not re.search(r"[.;]\s+\S", raw)
+            ):
+                req = req.model_copy(update={"importance": RequirementImportance.PREFERRED})
+                corrected += 1
+            requirements.append(req)
+        roles.append(role.model_copy(update={"requirements": requirements}))
+    return extracted.model_copy(update={"roles": roles}), corrected
