@@ -1082,7 +1082,11 @@ class OpportunityService:
                     rag_shadow_ready = True
                     rag_report["status"] = "lexical"
                     rag_report["index_updates"] = refreshed
-                    if embedding_key:
+                    rag_report["backfill_mode"] = (
+                        "independent" if self.settings.independent_backfill_enabled
+                        else "per_analysis"
+                    )
+                    if embedding_key and not self.settings.independent_backfill_enabled:
                         try:
                             embedded = await asyncio.wait_for(
                                 retriever.embed_missing(
