@@ -290,6 +290,7 @@ export type OpportunityAnalysis = {
       unsupported_excerpt: number;
       mandatory_review: number;
       merged_roles: number;
+      preferred_corrected?: number;
       findings: string[];
     };
     readiness?: {
@@ -302,6 +303,7 @@ export type OpportunityAnalysis = {
       best_team_role_fit: number | null;
       source_review_pending: boolean;
       complete_team_found: boolean;
+      candidate_counts?: { role: string; quantity: number; qualified: number; verification: number; partial: number; unsupported: number }[];
       candidate_pool_limit_per_role: number;
     };
     retrieval?: {
@@ -309,6 +311,7 @@ export type OpportunityAnalysis = {
       status: string;
       mode: string;
       profiles: number;
+      backfill_mode?: string;
       coverage?: {
         records: number;
         people: number;
@@ -322,6 +325,9 @@ export type OpportunityAnalysis = {
         retained?: number;
         lexical_retained?: number;
         retrieved?: number;
+        role_id?: string;
+        benchmark?: { lexical: string[]; hybrid: string[] };
+        shortlists?: { limit: number; baseline: number; lexical_retained: number; hybrid_retained: number; eligible: number; lexical_eligible: number; hybrid_eligible: number }[];
       }[];
     };
   } | null;
@@ -379,6 +385,19 @@ export type RequirementMatch = {
   updated_at: string;
 };
 
+export type StaffingStatus = "qualified" | "verification" | "partial" | "unsupported";
+export type MandatoryFinding = {
+  label: string;
+  status: MatchStatus;
+  explanation: string | null;
+};
+export type RetrievalCoverage = {
+  enabled: boolean;
+  available?: boolean;
+  independent_backfill?: boolean;
+  coverage?: { records: number; people: number; embedded_records: number; embedded_people: number };
+};
+
 export type CandidateMatch = {
   id: string;
   role_id: string;
@@ -392,6 +411,8 @@ export type CandidateMatch = {
   person_name: string | null;
   professional_title: string | null;
   requirement_matches: RequirementMatch[];
+  staffing_status?: StaffingStatus;
+  mandatory_findings?: MandatoryFinding[];
   created_at: string;
   updated_at: string;
 };
@@ -404,6 +425,8 @@ export type RecommendedTeamMember = {
   assignment_score: number;
   person_name: string | null;
   role_title: string | null;
+  staffing_status?: StaffingStatus;
+  mandatory_findings?: MandatoryFinding[];
   created_at: string;
   updated_at: string;
 };
@@ -417,6 +440,8 @@ export type RecommendedTeam = {
   mandatory_constraints_satisfied: boolean;
   explanation: string | null;
   members: RecommendedTeamMember[];
+  required_slots?: number;
+  vacancies?: { role_id: string; role_title: string; quantity: number }[];
   created_at: string;
   updated_at: string;
 };

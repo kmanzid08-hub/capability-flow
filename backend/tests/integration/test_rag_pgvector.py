@@ -10,7 +10,9 @@ from app.services.consultant_retrieval import ConsultantEvidenceRetriever
 
 
 @pytest.mark.asyncio
-async def test_tenant_isolation_person_level_retrieval_and_vector_similarity() -> None:
+async def test_tenant_isolation_person_level_retrieval_and_vector_similarity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     database_url = os.getenv("RAG_TEST_DATABASE_URL")
     if not database_url:
         pytest.skip("Requires disposable RAG_TEST_DATABASE_URL")
@@ -90,5 +92,33 @@ async def test_tenant_isolation_person_level_retrieval_and_vector_similarity() -
                 "", limit=5, query_embedding=[1.0] + [0.0] * 1535
             )
             assert {hit.person_id for hit in semantic_hits} == {first, second}
+            await session.rollback()
+
+            async def fake_embeddings(texts: list[str], **_kwargs: object) -> list[list[float]]:
+                return [[1.0] + [0.0] * 1535 for _ in texts]
+
+            monkeypatch.setattr(
+                ConsultantEvidenceRetriever, "_embeddings", staticmethod(fake_embeddings),
+            )
+            # One batch touches both people, rather than fully processing the
+            # first person's eight records before the second person's record.
+            updated = await retriever.embed_missing(
+                api_key="mock", model="fair-test", batch_size=2, max_batches=1,
+            )
+            assert updated == 2
+            coverage = await retriever.coverage("gemini:fair-test")
+            assert coverage == {
+                "records": 9, "people": 2, "embedded_records": 2, "embedded_people": 2,
+            }
+            await session.rollback()
+            updated = await retriever.embed_missing(
+                api_key="mock", model="fair-test", batch_size=2, max_batches=1,
+            )
+            assert updated == 2
+            assert (await retriever.coverage("gemini:fair-test"))["embedded_records"] == 4
+            await session.rollback()
+            assert (await ConsultantEvidenceRetriever(
+                session, org_two,
+            ).coverage("gemini:fair-test"))["embedded_records"] == 0
     finally:
         await engine.dispose()

@@ -115,9 +115,16 @@ class OpportunityRepository:
                 RecommendedTeam.analysis_id == analysis_id,
                 RecommendedTeam.organization_id == self.organization_id,
             )
-            .order_by(RecommendedTeam.score.desc())
+            .order_by(RecommendedTeam.mandatory_constraints_satisfied.desc())
         )
-        return list(rows)
+        def ranking(team: RecommendedTeam) -> tuple[bool, int, float]:
+            suffix = team.name.rsplit(" ", 1)[-1]
+            return (
+                not team.mandatory_constraints_satisfied,
+                int(suffix) if suffix.isdigit() else 999,
+                -team.score,
+            )
+        return sorted(rows, key=ranking)
 
     async def team_members(self, team_id: uuid.UUID) -> list[RecommendedTeamMember]:
         rows = await self.session.scalars(

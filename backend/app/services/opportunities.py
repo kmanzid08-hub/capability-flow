@@ -41,7 +41,11 @@ from app.models.opportunity_enums import (
 from app.repositories.opportunities import OpportunityRepository
 from app.schemas.opportunity import ExtractedOpportunity, OpportunityCreate, OpportunityUpdate
 from app.services.ai_jobs import AIJobService
-from app.services.consultant_retrieval import ConsultantEvidenceRetriever, summarize_shadow_recall
+from app.services.consultant_retrieval import (
+    ConsultantEvidenceRetriever,
+    shortlist_metrics,
+    summarize_shadow_recall,
+)
 from app.services.explicit_staffing import reconcile_explicit_staffing
 from app.services.matching import CandidateEvaluation, MatchingEngine, PersonProfile
 from app.services.opportunity_metadata import suggest_metadata
@@ -56,6 +60,7 @@ from app.services.requirement_normalization import (
     normalize_requirement_type,
 )
 from app.services.source_grounding import (
+    reconcile_preferred_requirements,
     reconcile_source_roles,
     review_source_requirements,
 )
@@ -68,7 +73,9 @@ from app.services.team_optimizer import (
     TeamAssignment,
     TeamOptimizer,
     TeamOption,
+    credible_role_sets,
     distinct_assignments,
+    staffing_class,
 )
 
 logger = logging.getLogger(__name__)
@@ -84,8 +91,15 @@ class TeamConstraintAssessment:
 
 def _candidate_rank_key(
     item: CandidateEvaluation,
-) -> tuple[bool, bool, float, float]:
+) -> tuple[int, bool, bool, float, float]:
+    support = getattr(item, "supporting_requirement_count", None)
+    priority = (
+        {"qualified": 3, "verification": 2, "partial": 1, "unsupported": 0}[
+            staffing_class(item)
+        ] if support is not None else 1
+    )
     return (
+        priority,
         not item.mandatory_failed,
         not item.mandatory_unverified,
         float(item.score),
@@ -874,9 +888,14 @@ class OpportunityService:
             await self.session.commit()
             extracted = reconcile_explicit_staffing(extracted, source_text)
             extracted, merged_roles = reconcile_source_roles(extracted, source_text)
+            extracted, preferred_corrected = reconcile_preferred_requirements(
+                extracted, source_text,
+            )
             source_review = review_source_requirements(extracted, source_text, merged_roles)
             await self._persist_extracted(opportunity, analysis, extracted)
-            self._save_diagnostic(analysis, "source", source_review.as_json())
+            self._save_diagnostic(analysis, "source", {
+                **source_review.as_json(), "preferred_corrected": preferred_corrected,
+            })
 
             unresolved = [
                 role.title for role in extracted.roles
@@ -1079,8 +1098,13 @@ class OpportunityService:
                     await rag_session.commit()
                     rag_shadow_ready = True
                     rag_report["status"] = "lexical"
+                    rag_report["independently_labeled"] = False
                     rag_report["index_updates"] = refreshed
-                    if embedding_key:
+                    rag_report["backfill_mode"] = (
+                        "independent" if self.settings.independent_backfill_enabled
+                        else "per_analysis"
+                    )
+                    if embedding_key and not self.settings.independent_backfill_enabled:
                         try:
                             embedded = await asyncio.wait_for(
                                 retriever.embed_missing(
@@ -1088,7 +1112,9 @@ class OpportunityService:
                                     model=self.settings.rag_embedding_model,
                                     provider=self.settings.rag_embedding_provider,
                                     batch_size=self.settings.rag_embedding_batch_size,
-                                    max_batches=self.settings.rag_embedding_max_batches_per_analysis,
+                                    max_batches=(
+                                        self.settings.rag_embedding_max_batches_per_analysis
+                                    ),
                                 ),
                                 timeout=25.0,
                             )
@@ -1104,7 +1130,8 @@ class OpportunityService:
                                 exc_info=True,
                             )
                     rag_report["coverage"] = await retriever.coverage(
-                        f"{self.settings.rag_embedding_provider}:{self.settings.rag_embedding_model}"
+                        f"{self.settings.rag_embedding_provider}:"
+                        f"{self.settings.rag_embedding_model}"
                     )
                     logger.info(
                         "RAG shadow evidence index refreshed: organization=%s records=%s",
@@ -1118,6 +1145,7 @@ class OpportunityService:
         self._save_diagnostic(analysis, "retrieval", rag_report)
         await self.session.commit()
         role_sets: list[RoleCandidateSet] = []
+        role_candidate_counts: list[dict[str, object]] = []
         best_unverified_by_role: dict[uuid.UUID, bool] = {}
         best_evaluation_by_role: dict[uuid.UUID, CandidateEvaluation] = {}
         requirements_by_role: dict[uuid.UUID, list[OpportunityRequirement]] = {}
@@ -1161,6 +1189,14 @@ class OpportunityService:
                     await asyncio.sleep(0)
 
             _retain_top_candidate_evaluations(evaluations, candidate_limit)
+            role_candidate_counts.append({
+                "role": role.title,
+                "quantity": role.quantity,
+                **{
+                    state: sum(staffing_class(e) == state for e in evaluations)
+                    for state in ("qualified", "verification", "partial", "unsupported")
+                },
+            })
             if rag_shadow_ready:
                 try:
                     query = " ".join(
@@ -1230,6 +1266,10 @@ class OpportunityService:
                         semantic_used = embedding is not None and bool(vector_count)
                         if semantic_used:
                             rag_report["status"] = "hybrid"
+                        eligible_ids = {
+                            evaluation.person.id for evaluation in evaluations
+                            if staffing_class(evaluation) == "qualified"
+                        }
                         rag_roles.append({
                             "role": role.title,
                             "mode": "hybrid" if semantic_used else "lexical",
@@ -1237,6 +1277,23 @@ class OpportunityService:
                             "retained": found,
                             "lexical_retained": lexical_found,
                             "retrieved": len(hits),
+                            "role_id": str(role.id),
+                            # Tenant-scoped IDs enable an independent reviewer to
+                            # benchmark retrieval without copying CV text.
+                            "benchmark": {
+                                "lexical": [str(hit.person_id) for hit in lexical_hits[:50]],
+                                "hybrid": [str(hit.person_id) for hit in hits[:50]],
+                            },
+                            "shortlists": shortlist_metrics(
+                                baseline,
+                                [hit.person_id for hit in lexical_hits],
+                                [hit.person_id for hit in hits],
+                                eligible=eligible_ids,
+                                cutoffs=tuple(
+                                    k for k in (10, 25, 50)
+                                    if k <= self.settings.rag_shadow_limit
+                                ),
+                            ),
                         })
                         logger.info(
                             "RAG shadow comparison: opportunity=%s role=%s "
@@ -1268,14 +1325,13 @@ class OpportunityService:
                     mandatory_failed=evaluation.mandatory_failed,
                     rank=rank,
                     explanation=(
-                        "One or more mandatory requirements are confirmed as not satisfied."
+                        "No positive role evidence; not eligible for a staffing slot."
+                        if staffing_class(evaluation) == "unsupported"
+                        else "Partial candidate; mandatory qualifications are not established."
                         if evaluation.mandatory_failed
-                        else (
-                            "No confirmed mandatory gap, but one or more requirements "
-                            "need verification."
-                            if evaluation.mandatory_unverified
-                            else "All mandatory requirements satisfied."
-                        )
+                        else "Potential candidate; mandatory evidence needs verification."
+                        if evaluation.mandatory_unverified
+                        else "All recorded mandatory requirements satisfied."
                     ),
                 )
                 self.repo.add(match)
@@ -1289,7 +1345,14 @@ class OpportunityService:
                             requirement_id=requirement.id,
                             status=result.status,
                             score=result.score,
-                            evidence_json=[item.as_json() for item in result.evidence],
+                            evidence_json=[
+                                {
+                                    **item.as_json(),
+                                    **({"supports_requirement": True}
+                                       if result.relevant_unverified_evidence else {}),
+                                }
+                                for item in result.evidence
+                            ],
                             explanation=result.explanation,
                         )
                     )
@@ -1310,6 +1373,9 @@ class OpportunityService:
             })
             await self.session.commit()
 
+        self._save_diagnostic(analysis, "candidate_review", {
+            "roles": role_candidate_counts,
+        })
         await self.session.commit()
         if partial_review:
             # Do not produce a complete team or company readiness from an
@@ -1335,7 +1401,8 @@ class OpportunityService:
         }
         profiles.clear()
 
-        options = await run_in_threadpool(self.optimizer.build, role_sets, None)
+        options = await run_in_threadpool(self.optimizer.build_credible, role_sets, None)
+        required_slots = sum(role.quantity for role in role_sets)
         team_requirements = await self.repo.team_requirements(analysis.id)
         await self.session.commit()
 
@@ -1352,14 +1419,19 @@ class OpportunityService:
                 option.assignments, team_requirements, profiles_by_person
             )
             role_failures = tuple(
-                f"Role requirements not met for {assignment.role_title}"
-                for assignment in option.assignments
-                if assignment.candidate.mandatory_failed
+                f"Vacant: {role.role_title} ({role.quantity - filled} slot(s))"
+                for role in role_sets
+                if (filled := sum(
+                    item.role_id == role.role_id for item in option.assignments
+                )) < role.quantity
             )
             role_unverified = tuple(
-                f"Evidence needs verification for {assignment.role_title}"
+                f"{assignment.role_title}: {requirement.label}"
                 for assignment in option.assignments
-                if assignment.candidate.mandatory_unverified
+                for requirement in requirements_by_role[assignment.role_id]
+                if requirement.importance == RequirementImportance.MANDATORY
+                and assignment.candidate.requirement_results[requirement.id].status
+                == MatchStatus.UNVERIFIED
             )
             assessed_options.append((option, team_assessment, role_failures, role_unverified))
             await asyncio.sleep(0)
@@ -1368,15 +1440,28 @@ class OpportunityService:
         # teams with a confirmed mandatory gap. Role-fit score breaks ties.
         assessed_options.sort(
             key=lambda item: (
-                2
-                if not item[2] and not item[3] and item[1].fully_satisfied
-                else (1 if not item[2] and not item[1].confirmed_gap_labels else 0),
-                -len(item[2]) - len(item[1].confirmed_gap_labels),
+                not item[2] and not item[3] and item[1].fully_satisfied,
+                sum(not a.candidate.mandatory_unverified for a in item[0].assignments),
+                len(item[0].assignments),
+                -len(item[1].confirmed_gap_labels),
                 -len(item[3]) - len(item[1].unverified_labels),
                 item[0].score,
             ),
             reverse=True,
         )
+        # Do not present weaker, needlessly vacant options just to reach a quota.
+        if assessed_options:
+            primary = assessed_options[0]
+            best_verified = sum(
+                not a.candidate.mandatory_unverified for a in primary[0].assignments
+            )
+            best_filled = len(primary[0].assignments)
+            assessed_options = [
+                item for item in assessed_options
+                if len(item[0].assignments) == best_filled
+                and sum(not a.candidate.mandatory_unverified
+                        for a in item[0].assignments) == best_verified
+            ]
         # Prefer genuinely different alternatives instead of three near-identical teams.
         # A useful alternative should change at least two role assignments when the search
         # space permits it; if not, fill the remaining slots with the next best options.
@@ -1398,7 +1483,10 @@ class OpportunityService:
                 tuple[str, ...],
             ],
         ) -> tuple[object, ...]:
-            return tuple(assignment.candidate.person.id for assignment in item[0].assignments)
+            return tuple(
+                (assignment.role_id, assignment.candidate.person.id)
+                for assignment in item[0].assignments
+            )
 
         for candidate in assessed_options:
             signature = option_signature(candidate)
@@ -1406,15 +1494,7 @@ class OpportunityService:
                 diversified.append(candidate)
             else:
                 sufficiently_different = all(
-                    sum(
-                        left != right
-                        for left, right in zip(
-                            signature,
-                            option_signature(existing),
-                            strict=False,
-                        )
-                    )
-                    >= 2
+                    len(set(signature) ^ set(option_signature(existing))) >= 4
                     for existing in diversified
                 )
                 if sufficiently_different:
@@ -1431,6 +1511,16 @@ class OpportunityService:
                     break
         assessed_options = diversified
 
+        current_diagnostics = (analysis.extracted_metadata or {}).get("_diagnostics")
+        source_report = (
+            current_diagnostics.get("source") if isinstance(current_diagnostics, dict) else None
+        )
+        source_review_required = bool(
+            isinstance(source_report, dict)
+            and (
+                source_report.get("mandatory_review") or source_report.get("missing_role_headings")
+            )
+        )
         best_team_assessment: TeamConstraintAssessment | None = None
         for index, (
             option,
@@ -1444,35 +1534,41 @@ class OpportunityService:
             confirmed_issues = (*role_failures, *team_assessment.confirmed_gap_labels)
             verification_issues = (*role_unverified, *team_assessment.unverified_labels)
 
+            full_team = len(option.assignments) == required_slots
+            compliant = (
+                full_team and option.mandatory_constraints_satisfied
+                and team_assessment.fully_satisfied and not role_unverified
+                and not source_review_required
+            )
+            explanation = (
+                f"{len(option.assignments)} of {required_slots} positions filled with "
+                "evidence-supported candidates."
+            )
             if confirmed_issues:
-                issue_text = "; ".join(confirmed_issues[:4])
-                explanation = (
-                    "All requested role assignments are filled, but confirmed mandatory "
-                    f"requirements are not met: {issue_text}."
-                )
-            elif verification_issues:
-                issue_text = "; ".join(verification_issues[:4])
-                explanation = (
-                    "All requested role assignments are filled. Mandatory evidence needs "
-                    f"verification: {issue_text}."
-                )
+                explanation += " Outstanding staffing or team gaps: " + "; ".join(
+                    confirmed_issues
+                ) + "."
+            if verification_issues:
+                explanation += " Mandatory evidence needs verification: " + "; ".join(
+                    verification_issues
+                ) + "."
+            if source_review_required:
+                explanation += " Mandatory source requirements still need verification."
+            if compliant:
+                explanation += " All extracted mandatory role and team requirements confirmed."
             else:
-                explanation = (
-                    "All requested role assignments are filled and all mandatory role "
-                    "and team requirements are confirmed."
-                )
+                explanation += " Planning option only; not a submission-ready team."
 
             team = RecommendedTeam(
                 organization_id=self.organization_id,
                 opportunity_id=opportunity.id,
                 analysis_id=analysis.id,
-                name=f"Recommended Team {index}",
-                score=option.score,
-                mandatory_constraints_satisfied=(
-                    option.mandatory_constraints_satisfied
-                    and team_assessment.fully_satisfied
-                    and not role_unverified
+                name=(
+                    f"Recommended Team {index}" if compliant
+                    else f"Potential Team Configuration {index}"
                 ),
+                score=option.score,
+                mandatory_constraints_satisfied=compliant,
                 explanation=explanation,
             )
             self.repo.add(team)
@@ -1534,11 +1630,11 @@ class OpportunityService:
                         analysis_id=analysis.id,
                         role_id=role.id,
                         severity="critical" if role.is_mandatory else "warning",
-                        label=f"Confirmed mandatory capability gap for {role.title}",
+                        label=f"Mandatory qualification not established for {role.title}",
                         best_candidate_person_id=best.person_id if best else None,
                         best_candidate_score=best.score if best else None,
                         recommendation=(
-                            f"Confirmed requirement gap(s): {detail} Review the supporting "
+                            f"Recorded requirement gap(s): {detail} Review the supporting "
                             "evidence before considering external recruitment, subcontracting, "
                             "or partner capability."
                         ),
@@ -1602,7 +1698,6 @@ class OpportunityService:
 
         # Readiness measures verified mandatory role slots and collective
         # conditions, not the average of independent role-fit rankings.
-        required_slots = sum(role.quantity for role in role_sets)
         mandatory_team = sum(
             req.importance == RequirementImportance.MANDATORY for req in team_requirements
         )
@@ -1619,9 +1714,10 @@ class OpportunityService:
             )
             team_fit: float | None = option.score
         else:
-            filled_slots = len(await run_in_threadpool(distinct_assignments, role_sets))
+            eligible_sets = credible_role_sets(role_sets)
+            filled_slots = len(await run_in_threadpool(distinct_assignments, eligible_sets))
             verified_slots = len(await run_in_threadpool(
-                distinct_assignments, role_sets, verified_only=True,
+                distinct_assignments, eligible_sets, verified_only=True,
             ))
             verified_team = 0
             team_fit = None
@@ -1642,7 +1738,7 @@ class OpportunityService:
         )
         analysis.readiness_score = None if source_pending else readiness
         self._save_diagnostic(analysis, "readiness", {
-            "method": "verified_distinct_assignments_v1",
+            "method": "evidence_supported_staffing_v2",
             "required_slots": required_slots,
             "filled_slots": filled_slots,
             "verified_slots": verified_slots,
@@ -1651,7 +1747,8 @@ class OpportunityService:
             "best_team_role_fit": team_fit,
             "source_review_pending": source_pending,
             "candidate_pool_limit_per_role": candidate_limit,
-            "complete_team_found": bool(assessed_options),
+            "candidate_counts": role_candidate_counts,
+            "complete_team_found": filled_slots == required_slots and required_slots > 0,
         })
         if filled_slots < required_slots:
             self.repo.add(CapabilityGap(
@@ -1660,10 +1757,11 @@ class OpportunityService:
                 analysis_id=analysis.id,
                 role_id=None,
                 severity="critical",
-                label="Insufficient distinct consultants for the complete team",
+                label="Insufficient evidence-supported consultants for the complete team",
                 recommendation=(
                     f"Only {filled_slots} of {required_slots} slots can be assigned to "
-                    "different consultants in the retained candidate pool. Review staffing."
+                    "different evidence-supported consultants in the retained candidate pool. "
+                    "Review partial candidates, documentary evidence or external staffing."
                 ),
             ))
         await self.session.commit()

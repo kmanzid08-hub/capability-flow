@@ -27,12 +27,17 @@ import type {
 import { StatusBadge } from "../../components/StatusBadge";
 import { qk } from "../../lib/queryKeys";
 import { EmptyState } from "./display";
+import { staffingLabel } from "./staffing";
 function teamComplianceState(
   team: RecommendedTeam,
 ): "satisfied" | "verification" | "gap" {
   if (team.mandatory_constraints_satisfied) {
     return "satisfied";
   }
+
+  if (team.vacancies?.length || team.members.some(
+    (member) => member.staffing_status === "partial" || member.staffing_status === "unsupported",
+  )) return "gap";
 
   const explanation = (team.explanation ?? "").toLowerCase();
   if (
@@ -116,8 +121,8 @@ export function RecommendedTeams({
   if (!query.data?.length) {
     return (
       <EmptyState
-        title="No complete team available"
-        text="Capability Flow could not construct a full internal team from the current candidate pool. Review the capability gaps for the missing roles."
+        title="No evidence-supported staffing plan available"
+        text="No suitable combination could be established from the current records. Review individual partial matches and capability gaps, or recruit additional specialists."
       />
     );
   }
@@ -137,7 +142,7 @@ export function RecommendedTeams({
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="font-serif text-2xl">
-                    {team.name}
+                    {team.mandatory_constraints_satisfied ? team.name : `Potential team ${index + 1}`}
                   </h3>
 
                   {index === 0 && (
@@ -148,9 +153,13 @@ export function RecommendedTeams({
                     </span>
                   )}
 
-                  <StatusBadge
-                    value={team.status}
-                  />
+                  {team.mandatory_constraints_satisfied ? (
+                    <StatusBadge value={team.status} />
+                  ) : (
+                    <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs text-slate-600">
+                      Planning only
+                    </span>
+                  )}
                 </div>
 
                 <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">
@@ -167,7 +176,7 @@ export function RecommendedTeams({
                   %
                 </p>
                 <p className="text-xs text-slate-400">
-                  average role fit
+                  average assigned-role fit
                 </p>
               </div>
             </div>
@@ -189,15 +198,36 @@ export function RecommendedTeams({
                         "Unnamed person"}
                     </p>
                     <p className="mt-1 text-sm text-slate-500">
-                      {Math.round(
-                        member.assignment_score,
-                      )}
-                      % role match
+                      {Math.round(member.assignment_score)}% role match ·{" "}
+                      {staffingLabel(member.staffing_status)}
                     </p>
+                    {!!member.mandatory_findings?.length && (
+                      <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-slate-600">
+                        {member.mandatory_findings.map((finding, i) => (
+                          <li key={i}>{finding.label} — {finding.status.replaceAll("_", " ")}
+                            {finding.explanation && `: ${finding.explanation}`}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </Link>
                 ),
               )}
+              {team.vacancies?.map((vacancy) => (
+                <div key={vacancy.role_id} className="rounded-xl border border-dashed border-slate-300 p-4">
+                  <p className="text-xs font-semibold uppercase text-slate-500">{vacancy.role_title}</p>
+                  <p className="mt-2 font-semibold">Vacant · {vacancy.quantity} needed</p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Review partial candidates or obtain a suitably qualified specialist.
+                  </p>
+                </div>
+              ))}
             </div>
+            {team.required_slots != null && (
+              <p className="mt-4 text-sm text-slate-600">
+                {team.members.length}/{team.required_slots} positions assigned
+              </p>
+            )}
 
             <div className="mt-5 flex flex-wrap items-center gap-3">
               <Button
@@ -211,7 +241,7 @@ export function RecommendedTeams({
               >
                 {team.id === selectedTeamId
                   ? "Selected team"
-                  : "Select this team"}
+                  : team.mandatory_constraints_satisfied ? "Select this team" : "Save planning option"}
               </Button>
 
               {team.id === selectedTeamId && (
@@ -256,7 +286,7 @@ export function RecommendedTeams({
                     className="text-red-600"
                   />
                   <span className="font-semibold text-red-700">
-                    Confirmed mandatory requirement gap
+                    Staffing or mandatory requirements not established
                   </span>
                 </>
               )}

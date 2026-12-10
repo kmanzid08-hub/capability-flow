@@ -56,6 +56,17 @@ class OpportunityIntelligenceSettings(BaseSettings):
     rag_shadow_limit: int = Field(default=100, ge=10, le=500)
     rag_embedding_batch_size: int = Field(default=8, ge=1, le=100)
     rag_embedding_max_batches_per_analysis: int = Field(default=2, ge=0, le=100)
+    rag_backfill_enabled: bool = True
+    rag_backfill_allow_paid_provider: bool = False
+    rag_backfill_batch_size: int = Field(default=32, ge=1, le=100)
+    rag_backfill_interval_seconds: int = Field(default=60, ge=30, le=3600)
+    rag_backfill_max_cooldown_seconds: int = Field(default=21600, ge=600, le=86400)
+
+    @property
+    def independent_backfill_enabled(self) -> bool:
+        return self.rag_shadow_enabled and self.rag_backfill_enabled and (
+            self.rag_embedding_provider == "gemini" or self.rag_backfill_allow_paid_provider
+        )
 
     opportunity_default_team_options: int = Field(
         default=3,

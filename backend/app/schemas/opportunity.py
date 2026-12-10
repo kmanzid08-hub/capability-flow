@@ -199,6 +199,18 @@ class RequirementMatchResponse(AuditFields):
     explanation: str | None
 
 
+class MandatoryFindingResponse(BaseModel):
+    label: str
+    status: MatchStatus
+    explanation: str | None = None
+
+
+class StaffingVacancyResponse(BaseModel):
+    role_id: uuid.UUID
+    role_title: str
+    quantity: int
+
+
 class CandidateMatchResponse(AuditFields):
     role_id: uuid.UUID
     person_id: uuid.UUID
@@ -211,6 +223,8 @@ class CandidateMatchResponse(AuditFields):
     person_name: str | None = None
     professional_title: str | None = None
     requirement_matches: list[RequirementMatchResponse] = Field(default_factory=list)
+    staffing_status: str = "unsupported"
+    mandatory_findings: list[MandatoryFindingResponse] = Field(default_factory=list)
 
 
 class RecommendedTeamMemberResponse(AuditFields):
@@ -220,6 +234,8 @@ class RecommendedTeamMemberResponse(AuditFields):
     assignment_score: float
     person_name: str | None = None
     role_title: str | None = None
+    staffing_status: str = "unsupported"
+    mandatory_findings: list[MandatoryFindingResponse] = Field(default_factory=list)
 
 
 class RecommendedTeamResponse(AuditFields):
@@ -230,6 +246,8 @@ class RecommendedTeamResponse(AuditFields):
     mandatory_constraints_satisfied: bool
     explanation: str | None
     members: list[RecommendedTeamMemberResponse] = Field(default_factory=list)
+    required_slots: int = 0
+    vacancies: list[StaffingVacancyResponse] = Field(default_factory=list)
 
 
 class CapabilityGapResponse(AuditFields):

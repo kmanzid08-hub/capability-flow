@@ -180,3 +180,44 @@ def test_team_optimizer_can_use_candidate_beyond_old_top_eight_cutoff() -> None:
     assert options
     assert len(options[0].assignments) == 9
     assert len({assignment.candidate.person.id for assignment in options[0].assignments}) == 9
+
+
+def test_absent_education_is_unknown_not_a_confirmed_failure() -> None:
+    engine = MatchingEngine(None, uuid.uuid4())  # type: ignore[arg-type]
+    result = engine.evaluate_requirement(
+        _profile(),
+        _requirement(
+            requirement_type=RequirementType.EDUCATION,
+            minimum_degree_level="master",
+            minimum_years=None,
+        ),
+    )
+    assert result.status == MatchStatus.UNVERIFIED
+    assert result.score == 0
+    assert not result.relevant_unverified_evidence
+
+
+def test_recorded_skill_without_duration_remains_verifiable() -> None:
+    engine = MatchingEngine(None, uuid.uuid4())  # type: ignore[arg-type]
+    profile = _profile()
+    profile.skills = [SimpleNamespace(name="Python", years_experience=None)]
+    result = engine.evaluate_requirement(profile, _requirement(
+        requirement_type=RequirementType.SKILL,
+        label="Python", normalized_value="Python", values_json=None,
+        minimum_years=5, operator="match",
+    ))
+    assert result.status == MatchStatus.UNVERIFIED
+    assert result.relevant_unverified_evidence
+
+
+def test_all_of_skill_cannot_pass_with_only_one_skill() -> None:
+    engine = MatchingEngine(None, uuid.uuid4())  # type: ignore[arg-type]
+    profile = _profile()
+    profile.skills = [SimpleNamespace(name="Python", years_experience=10)]
+    result = engine.evaluate_requirement(profile, _requirement(
+        requirement_type=RequirementType.SKILL,
+        label="Python and PostgreSQL", normalized_value=None,
+        values_json=["Python", "PostgreSQL"], operator="all_of", minimum_years=None,
+    ))
+    assert result.status == MatchStatus.UNVERIFIED
+    assert result.relevant_unverified_evidence

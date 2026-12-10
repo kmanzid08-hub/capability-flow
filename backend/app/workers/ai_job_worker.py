@@ -9,12 +9,14 @@ import uuid
 from fastapi import HTTPException
 
 from app.core.config import Settings, get_settings
+from app.core.opportunity_config import get_opportunity_intelligence_settings
 from app.db.session import AsyncSessionLocal
 from app.models.ai_job import AIJob, AIJobStatus, AIJobType
 from app.services.ai_jobs import AIJobQueueService
 from app.services.analysis_control import register_analysis_task, unregister_analysis_task
 from app.services.opportunities import OpportunityService
 from app.services.profile_ai import ProfileAIService
+from app.workers.embedding_backfill import run_embedding_backfill
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +47,11 @@ class AIJobWorker:
                 name=f"ai-job-worker-{slot}",
             )
             self._slots.append(task)
+        if get_opportunity_intelligence_settings().independent_backfill_enabled:
+            self._slots.append(asyncio.create_task(
+                run_embedding_backfill(self._stop, self.settings),
+                name="consultant-embedding-backfill",
+            ))
         logger.info(
             "AI job worker started: worker_id=%s concurrency=%s",
             self.worker_id,
@@ -328,6 +335,7 @@ class AIJobWorker:
 
 async def run_worker_forever() -> None:
     """Optional standalone worker entrypoint for a future dedicated service."""
+    logging.basicConfig(level=logging.INFO)
     worker = AIJobWorker()
     await worker.start()
     try:
