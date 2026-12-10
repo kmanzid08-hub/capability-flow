@@ -1270,6 +1270,13 @@ class OpportunityService:
                             "retained": found,
                             "lexical_retained": lexical_found,
                             "retrieved": len(hits),
+                            "role_id": str(role.id),
+                            # Tenant-scoped IDs enable an independent reviewer to
+                            # benchmark retrieval without copying CV text.
+                            "benchmark": {
+                                "lexical": [str(hit.person_id) for hit in lexical_hits[:50]],
+                                "hybrid": [str(hit.person_id) for hit in hits[:50]],
+                            },
                             "shortlists": shortlist_metrics(
                                 baseline,
                                 [hit.person_id for hit in lexical_hits],
@@ -1428,6 +1435,19 @@ class OpportunityService:
             ),
             reverse=True,
         )
+        # Do not present weaker, needlessly vacant options just to reach a quota.
+        if assessed_options:
+            primary = assessed_options[0]
+            best_verified = sum(
+                not a.candidate.mandatory_unverified for a in primary[0].assignments
+            )
+            best_filled = len(primary[0].assignments)
+            assessed_options = [
+                item for item in assessed_options
+                if len(item[0].assignments) == best_filled
+                and sum(not a.candidate.mandatory_unverified
+                        for a in item[0].assignments) == best_verified
+            ]
         # Prefer genuinely different alternatives instead of three near-identical teams.
         # A useful alternative should change at least two role assignments when the search
         # space permits it; if not, fill the remaining slots with the next best options.
