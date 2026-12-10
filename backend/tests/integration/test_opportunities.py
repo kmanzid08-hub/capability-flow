@@ -586,3 +586,64 @@ async def test_partial_requirements_match_available_roles_and_reuse_saved_source
         headers=headers(registration),
     )
     assert rejected.status_code == 409
+
+
+async def test_credible_staffing_api_reports_vacancy_and_source_anchored_compliance(
+    client: AsyncClient,
+) -> None:
+    registration = await register(client, "credible-vacancy")
+    person_id = await create_person_with_capabilities(client, registration)
+    opportunity = await client.post(
+        "/api/v1/opportunities", headers=headers(registration),
+        json={"title": "Data and legal assignment"},
+    )
+    base = "/api/v1/opportunities/" + opportunity.json()["id"]
+    quote_a = "Data Engineer must have documented Python skills."
+    quote_b = "Legal Specialist must hold a law degree."
+    response = await client.post(
+        base + "/sources/text", headers=headers(registration),
+        json={"text": quote_a + "\n" + quote_b},
+    )
+    assert response.status_code == 201
+    extracted = ExtractedOpportunity.model_validate({
+        "summary": "Two distinct specialists.",
+        "roles": [
+            {"title": "Data Engineer", "requirements": [{
+                "label": "Python skills", "requirement_type": "skill",
+                "normalized_value": "Python", "source_excerpt": quote_a,
+            }]},
+            {"title": "Legal Specialist", "requirements": [{
+                "label": "Bachelor's in Law", "requirement_type": "education",
+                "minimum_degree_level": "bachelor", "normalized_value": "Law",
+                "source_excerpt": quote_b,
+            }]},
+        ],
+    })
+    with patch(
+        "app.services.opportunities.GeminiRequirementExtractor.extract",
+        new=AsyncMock(return_value=extracted),
+    ):
+        analyzed = await client.post(base + "/analyze", headers=headers(registration))
+    assert analyzed.status_code == 200, analyzed.text
+    data = analyzed.json()
+    assert data["readiness_score"] == 50
+    assert data["analysis_diagnostics"]["readiness"]["filled_slots"] == 1
+    assert not data["analysis_diagnostics"]["readiness"]["complete_team_found"]
+    teams = await client.get(base + "/teams", headers=headers(registration))
+    assert teams.status_code == 200, teams.text
+    option = teams.json()[0]
+    assert option["required_slots"] == 2
+    assert len(option["members"]) == 1
+    assert option["members"][0]["person_id"] == person_id
+    assert option["members"][0]["staffing_status"] == "qualified"
+    assert option["vacancies"][0]["role_title"] == "Legal Specialist"
+    assert not option["mandatory_constraints_satisfied"]
+    assert option["name"].startswith("Potential Team")
+    roles = (await client.get(base + "/roles", headers=headers(registration))).json()
+    legal_role = next(role for role in roles if role["title"] == "Legal Specialist")
+    matches = await client.get(
+        base + "/roles/" + legal_role["id"] + "/matches", headers=headers(registration),
+    )
+    assert matches.status_code == 200
+    assert matches.json()[0]["staffing_status"] == "unsupported"
+    assert matches.json()[0]["mandatory_findings"][0]["label"] == "Bachelor's in Law"
