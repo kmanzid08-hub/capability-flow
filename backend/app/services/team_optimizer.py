@@ -84,8 +84,9 @@ def distinct_assignments(
 
 def has_positive_role_evidence(candidate: CandidateEvaluation) -> bool:
     """Do not treat unverified generic evidence or a numerical fit as eligibility."""
-    if candidate.supporting_requirement_count is not None:
-        return candidate.supporting_requirement_count > 0
+    count = getattr(candidate, "supporting_requirement_count", None)
+    if count is not None:
+        return count > 0
     return any(
         result.evidence and result.status in {MatchStatus.MATCHED, MatchStatus.PARTIAL}
         for result in candidate.requirement_results.values()
