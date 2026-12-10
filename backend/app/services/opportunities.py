@@ -56,6 +56,7 @@ from app.services.requirement_normalization import (
     normalize_requirement_type,
 )
 from app.services.source_grounding import (
+    reconcile_preferred_requirements,
     reconcile_source_roles,
     review_source_requirements,
 )
@@ -876,9 +877,14 @@ class OpportunityService:
             await self.session.commit()
             extracted = reconcile_explicit_staffing(extracted, source_text)
             extracted, merged_roles = reconcile_source_roles(extracted, source_text)
+            extracted, preferred_corrected = reconcile_preferred_requirements(
+                extracted, source_text,
+            )
             source_review = review_source_requirements(extracted, source_text, merged_roles)
             await self._persist_extracted(opportunity, analysis, extracted)
-            self._save_diagnostic(analysis, "source", source_review.as_json())
+            self._save_diagnostic(analysis, "source", {
+                **source_review.as_json(), "preferred_corrected": preferred_corrected,
+            })
 
             unresolved = [
                 role.title for role in extracted.roles
