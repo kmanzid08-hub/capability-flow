@@ -325,6 +325,8 @@ export type OpportunityAnalysis = {
         retained?: number;
         lexical_retained?: number;
         retrieved?: number;
+        role_id?: string;
+        benchmark?: { lexical: string[]; hybrid: string[] };
         shortlists?: { limit: number; baseline: number; lexical_retained: number; hybrid_retained: number; eligible: number; lexical_eligible: number; hybrid_eligible: number }[];
       }[];
     };
