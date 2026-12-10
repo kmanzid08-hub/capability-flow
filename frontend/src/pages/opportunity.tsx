@@ -740,6 +740,29 @@ export function OpportunityPage() {
                             {retrieval.coverage.embedded_people}/{retrieval.profiles} profiles with vectors.
                           </p>
                         )}
+                        {retrieval.roles.some(role => role.benchmark) && (
+                          <button
+                            type="button"
+                            className="mt-3 text-xs font-semibold underline text-slate-600"
+                            onClick={() => {
+                              const blob = new Blob([JSON.stringify({
+                                analysis_id: analysis.id,
+                                opportunity_id: analysis.opportunity_id,
+                                roles: retrieval.roles.filter(role => role.benchmark).map(role => ({
+                                  role_id: role.role_id,
+                                  role: role.role,
+                                  benchmark: role.benchmark,
+                                })),
+                              }, null, 2)], { type: "application/json" });
+                              const url = URL.createObjectURL(blob);
+                              const anchor = document.createElement("a");
+                              anchor.href = url;
+                              anchor.download = "retrieval-review.json";
+                              anchor.click();
+                              setTimeout(() => URL.revokeObjectURL(url), 1000);
+                            }}
+                          >Export rankings for independent review</button>
+                        )}
                         <div className="mt-3 divide-y divide-slate-100">
                           {retrieval.roles.map((role, i) => (
                             <div key={i} className="py-2">
