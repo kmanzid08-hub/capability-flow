@@ -9,7 +9,8 @@ def test_backfill_is_rate_bounded_and_backs_off_on_errors() -> None:
 
 
 def test_backfill_only_runs_when_shadow_enabled_and_paid_provider_opted_in() -> None:
-    assert not OpportunityIntelligenceSettings(rag_shadow_enabled=False).independent_backfill_enabled
+    disabled = OpportunityIntelligenceSettings(rag_shadow_enabled=False)
+    assert not disabled.independent_backfill_enabled
     assert OpportunityIntelligenceSettings(rag_shadow_enabled=True).independent_backfill_enabled
     assert not OpportunityIntelligenceSettings(
         rag_shadow_enabled=True, rag_embedding_provider="openai",
