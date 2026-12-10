@@ -46,7 +46,8 @@ async def backfill_once(
             return 0
         busy = await lease.scalar(text(
             "SELECT EXISTS (SELECT 1 FROM ai_jobs "
-            "WHERE status IN ('QUEUED','RUNNING','RETRYING'))"
+            "WHERE status='RUNNING' OR (status IN ('QUEUED','RETRYING') "
+            "AND available_at<=now()))"
         ))
         if busy:
             return 0
