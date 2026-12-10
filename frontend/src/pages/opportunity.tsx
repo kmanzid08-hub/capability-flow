@@ -31,7 +31,8 @@ import { api } from "../lib/api";
 import type {
   Opportunity,
   OpportunityAnalysis,
-  OpportunityRole
+  OpportunityRole,
+  RetrievalCoverage
 } from "../types";
 
 
@@ -123,6 +124,15 @@ export function OpportunityPage() {
           analysisQuery.data?.status ?? "",
         ),
       ),
+  });
+
+  const retrievalCoverageQuery = useQuery({
+    queryKey: qk("opportunity-retrieval-coverage", opportunityId),
+    queryFn: () => api<RetrievalCoverage>(`/opportunities/${opportunityId}/retrieval-coverage`),
+    enabled: Boolean(opportunityId && tab === "overview" &&
+      analysisQuery.data?.analysis_diagnostics?.retrieval?.enabled),
+    refetchInterval: 60000,
+    retry: false,
   });
 
   const updateStatus =
@@ -588,7 +598,7 @@ export function OpportunityPage() {
                       score={
                         analysis.readiness_score
                       }
-                      label={analysis.analysis_diagnostics?.readiness ? "Verified readiness" : "Legacy role-fit estimate"}
+                      label={analysis.analysis_diagnostics?.readiness ? "Verified compliance" : "Legacy role-fit estimate"}
                     />
 
                     <div className="rounded-2xl border border-slate-200 bg-white p-5">
@@ -634,10 +644,23 @@ export function OpportunityPage() {
                     return (
                       <div className="mt-5 rounded-xl border border-slate-200 p-4 text-sm">
                         <p className="font-semibold">Staffing and compliance</p>
-                        <p className="mt-2 text-slate-600">
-                          {result.filled_slots}/{result.required_slots} distinct slots filled ·{" "}
-                          {result.verified_slots}/{result.required_slots} role slots verified
-                        </p>
+                        <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <div className="rounded-lg bg-slate-50 p-3">
+                            <p className="text-xs text-slate-500">Evidence-supported staffing</p>
+                            <p className="mt-1 text-xl font-semibold">{result.filled_slots}/{result.required_slots}</p>
+                          </div>
+                          <div className="rounded-lg bg-slate-50 p-3">
+                            <p className="text-xs text-slate-500">Fully verified positions</p>
+                            <p className="mt-1 text-xl font-semibold">{result.verified_slots}/{result.required_slots}</p>
+                          </div>
+                          <div className="rounded-lg bg-slate-50 p-3">
+                            <p className="text-xs text-slate-500">Assigned-role fit</p>
+                            <p className="mt-1 text-xl font-semibold">{percent(result.best_team_role_fit)}</p>
+                          </div>
+                        </div>
+                        {result.method !== "evidence_supported_staffing_v2" && (
+                          <p className="mt-2 text-amber-800">Legacy staffing assessment. Refresh matching for vacancy-aware results.</p>
+                        )}
                         <p className="mt-1 text-slate-600">
                           {result.verified_team_conditions}/{result.mandatory_team_conditions} mandatory team conditions verified
                           {result.best_team_role_fit != null &&
@@ -647,6 +670,17 @@ export function OpportunityPage() {
                           Readiness measures verified role slots and mandatory team conditions in the best available distinct-person team, not the average of independent candidate scores.
                           {!result.complete_team_found && " No full team was found in the retained candidate pool."}
                         </p>
+                        {!!result.candidate_counts?.length && (
+                          <details className="mt-3 border-t border-slate-100 pt-3">
+                            <summary className="cursor-pointer font-medium">Candidate suitability by role</summary>
+                            {result.candidate_counts.map((item, i) => (
+                              <p key={i} className="mt-2 text-xs text-slate-600">
+                                {item.role}: {item.qualified} qualified · {item.verification} verification needed ·{" "}
+                                {item.partial} partial · {item.unsupported} unsupported
+                              </p>
+                            ))}
+                          </details>
+                        )}
                         {result.source_review_pending && (
                           <p className="mt-2 text-amber-800">
                             Readiness withheld: mandatory source requirements need verification.
@@ -667,6 +701,7 @@ export function OpportunityPage() {
                           Source excerpts and explicit numeric experience thresholds are checked;
                           a located quote does not prove full semantic correctness.
                           {review.merged_roles > 0 && ` ${review.merged_roles} source-supported duplicate roles merged.`}
+                          {!!review.preferred_corrected && ` ${review.preferred_corrected} explicit preferences corrected.`}
                         </p>
                         {review.findings.length > 0 && (
                           <ul className="mt-3 list-disc space-y-1 pl-4 text-slate-600">
@@ -678,6 +713,7 @@ export function OpportunityPage() {
                   })()}
                   {analysis.analysis_diagnostics?.retrieval && (() => {
                     const retrieval = analysis.analysis_diagnostics.retrieval;
+                    const live = retrievalCoverageQuery.data;
                     return (
                       <details className="mt-4 rounded-xl border border-slate-200 p-4 text-sm">
                         <summary className="cursor-pointer font-medium">
@@ -686,10 +722,22 @@ export function OpportunityPage() {
                         <p className="mt-2 text-xs text-slate-500">
                           Shadow mode: retrieval does not control candidate rankings.
                         </p>
+                        {live?.coverage && (
+                          <div className="mt-2 rounded-lg bg-slate-50 p-3">
+                            <p className="font-medium">Live embedding coverage</p>
+                            <p className="mt-1 text-slate-600">
+                              {live.coverage.embedded_records}/{live.coverage.records} records ·{" "}
+                              {live.coverage.embedded_people}/{live.coverage.people} indexed profiles
+                            </p>
+                            <p className="mt-1 text-xs text-slate-500">
+                              {live.independent_backfill ? "Independent backfill enabled; pauses during foreground work and provider cooldowns." : "Independent backfill disabled."}
+                            </p>
+                          </div>
+                        )}
                         {retrieval.coverage && (
-                          <p className="mt-2 text-slate-600">
-                            {retrieval.coverage.embedded_records}/{retrieval.coverage.records} evidence records embedded ·{" "}
-                            {retrieval.coverage.embedded_people}/{retrieval.profiles} profiles with vectors
+                          <p className="mt-2 text-xs text-slate-500">
+                            At analysis time: {retrieval.coverage.embedded_records}/{retrieval.coverage.records} records ·{" "}
+                            {retrieval.coverage.embedded_people}/{retrieval.profiles} profiles with vectors.
                           </p>
                         )}
                         <div className="mt-3 divide-y divide-slate-100">
@@ -700,6 +748,17 @@ export function OpportunityPage() {
                                 {role.mode} · {role.retained ?? "—"}/{role.baseline_top ?? "—"} baseline top candidates retained
                                 {role.lexical_retained != null && ` · Lexical-only: ${role.lexical_retained}`}
                               </p>
+                              {!!role.shortlists?.length && (
+                                <div className="mt-1 text-xs text-slate-500">
+                                  {role.shortlists.map(row => (
+                                    <p key={row.limit}>
+                                      Top {row.limit}: hybrid {row.hybrid_retained}/{row.baseline}, lexical {row.lexical_retained}/{row.baseline}
+                                      {row.eligible > 0 && ` · Verified candidates: ${row.hybrid_eligible}/${row.eligible} hybrid, ${row.lexical_eligible}/${row.eligible} lexical`}
+                                    </p>
+                                  ))}
+                                  <p>Agreement with baseline only; no independent qualification labels.</p>
+                                </div>
+                              )}
                             </div>
                           ))}
                         </div>
