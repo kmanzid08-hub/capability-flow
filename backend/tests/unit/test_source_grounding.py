@@ -1,5 +1,6 @@
 from app.schemas.opportunity import ExtractedOpportunity
 from app.services.source_grounding import (
+    reconcile_preferred_requirements,
     reconcile_source_roles,
     review_source_requirements,
     staffing_headings,
@@ -72,3 +73,36 @@ def test_missing_role_and_wrong_numeric_threshold_flagged() -> None:
     assert report.mandatory_review == 1
     assert report.unsupported_excerpt == 1
     assert len(report.missing_role_headings) == 4
+
+
+def test_explicit_ideal_degree_is_not_mandatory() -> None:
+    quote = "The lead consultant should ideally have at least a Masters degree in agribusiness."
+    original = ExtractedOpportunity.model_validate({
+        "summary": "Staffing",
+        "roles": [{"title": "Lead consultant", "requirements": [{
+            "label": "Masters degree in agribusiness",
+            "requirement_type": "education",
+            "importance": "mandatory",
+            "source_excerpt": quote,
+        }]}],
+    })
+    corrected, count = reconcile_preferred_requirements(original, SOURCE)
+    assert count == 1
+    assert corrected.roles[0].requirements[0].importance.value == "preferred"
+
+
+def test_hard_or_unanchored_degree_is_not_demoted() -> None:
+    quote = "The lead consultant should ideally have a Masters degree and must hold a BSc."
+    original = ExtractedOpportunity.model_validate({
+        "summary": "Staffing",
+        "roles": [{"title": "Lead consultant", "requirements": [{
+            "label": "BSc",
+            "requirement_type": "education",
+            "importance": "mandatory",
+            "source_excerpt": quote,
+        }]}],
+    })
+    for source in (quote, SOURCE):
+        result, count = reconcile_preferred_requirements(original, source)
+        assert count == 0
+        assert result.roles[0].requirements[0].importance.value == "mandatory"
