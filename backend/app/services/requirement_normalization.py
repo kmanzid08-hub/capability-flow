@@ -19,7 +19,7 @@ _YEARS_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _LEADING_ACTIVITY_RE = re.compile(
-    r"^(?:experience\s+in\s+|with\s+experience\s+in\s+|leading\s+|conducting\s+|"
+    r"^(?:in\s+|experience\s+in\s+|with\s+experience\s+in\s+|leading\s+|conducting\s+|"
     r"undertaking\s+|performing\s+|carrying\s+out\s+|managing\s+|working\s+on\s+)",
     re.IGNORECASE,
 )
@@ -49,7 +49,7 @@ def _dedupe(values: list[str]) -> list[str]:
     seen: set[str] = set()
     result: list[str] = []
     for value in values:
-        cleaned = _clean(value)
+        cleaned = re.sub(r"^(?:and|or)\s+", "", _clean(value), flags=re.I)
         key = cleaned.casefold()
         if cleaned and key not in seen:
             seen.add(key)
