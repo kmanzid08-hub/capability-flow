@@ -812,8 +812,9 @@ class MatchingEngine:
         minimum = req.minimum_years or 0.0
         undated = [record for record, _ in matches if not record.start_date]
         if operator == "all_of" and targets:
-            # A union of years across unrelated dimensions must not satisfy a
-            # minimum which applies to every required experience dimension.
+            # Combined duration is not proof of the duration of every dimension.
+            # Unless the source says "each", ambiguous shared durations need
+            # review rather than a false hard rejection or a full pass.
             if minimum:
                 per_target_years = [
                     unique_duration_months(
@@ -822,7 +823,20 @@ class MatchingEngine:
                     ) / 12
                     for target in targets
                 ]
-                years = min(per_target_years)
+                weakest_years = min(per_target_years)
+                source_wording = normalize(
+                    req.label + " " + (getattr(req, "source_excerpt", None) or "")
+                )
+                if years >= minimum and weakest_years < minimum:
+                    if "each" not in source_wording.split():
+                        return RequirementEvaluation(
+                            MatchStatus.UNVERIFIED, 0.65,
+                            [Evidence(record.source, record.label, record.detail)
+                             for record, _ in matches[:5]],
+                            "Combined relevant duration meets the threshold, but its "
+                            "application to each required dimension needs verification.",
+                        )
+                    years = weakest_years
             target_strengths = [
                 max((score for _, score in strengths_by_target[target]), default=0.0)
                 for target in targets
