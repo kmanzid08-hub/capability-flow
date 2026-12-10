@@ -9,14 +9,22 @@ from app.models.opportunity import (
     CapabilityGap,
     Opportunity,
     OpportunityAnalysis,
+    OpportunityRequirement,
     OpportunitySource,
+    RequirementMatch,
 )
-from app.models.opportunity_enums import AnalysisStatus, OpportunitySourceType
+from app.models.opportunity_enums import (
+    AnalysisStatus,
+    MatchStatus,
+    OpportunitySourceType,
+    RequirementImportance,
+)
 from app.models.person import Person
 from app.schemas.opportunity import (
     AnalysisResponse,
     CandidateMatchResponse,
     CapabilityGapResponse,
+    MandatoryFindingResponse,
     OpportunityCreate,
     OpportunityIntakeResponse,
     OpportunityResponse,
@@ -29,10 +37,12 @@ from app.schemas.opportunity import (
     RoleResponse,
     SourceTextCreate,
     SourceUrlCreate,
+    StaffingVacancyResponse,
     TextIntakeCreate,
     UrlIntakeCreate,
 )
 from app.services.ai_jobs import AIJobQueueFull, AIJobService
+from app.services.consultant_retrieval import ConsultantEvidenceRetriever
 from app.services.opportunities import OpportunityService
 
 router = APIRouter(prefix="/opportunities", tags=["opportunities"])
@@ -480,6 +490,62 @@ async def roles(
     return output
 
 
+
+def _staffing_details(
+    requirements: list[OpportunityRequirement],
+    matches: list[RequirementMatch],
+) -> tuple[str, list[MandatoryFindingResponse]]:
+    by_id = {match.requirement_id: match for match in matches}
+    findings: list[MandatoryFindingResponse] = []
+    supported = False
+    for requirement in requirements:
+        result = by_id.get(requirement.id)
+        if requirement.importance == RequirementImportance.INFORMATIONAL:
+            continue
+        if result is not None and result.evidence_json and result.status in {
+            MatchStatus.MATCHED, MatchStatus.PARTIAL,
+        }:
+            supported = True
+        if requirement.importance != RequirementImportance.MANDATORY:
+            continue
+        if result is None or result.status != MatchStatus.MATCHED:
+            findings.append(MandatoryFindingResponse(
+                label=requirement.label,
+                status=result.status if result else MatchStatus.UNVERIFIED,
+                explanation=result.explanation if result else "No assessment recorded.",
+            ))
+    if not supported:
+        return "unsupported", findings
+    if any(item.status in {MatchStatus.MISSING, MatchStatus.PARTIAL} for item in findings):
+        return "partial", findings
+    return ("verification" if findings else "qualified"), findings
+
+
+@router.get("/{opportunity_id}/retrieval-coverage")
+async def retrieval_coverage(
+    opportunity_id: uuid.UUID,
+    membership: ActiveMembership,
+    user: CurrentUser,
+    session: SessionDep,
+) -> dict[str, object]:
+    svc = service(session, membership, user)
+    await svc.get(opportunity_id)
+    config = svc.settings
+    if not config.rag_shadow_enabled:
+        return {"enabled": False}
+    if session.bind is None or session.bind.dialect.name != "postgresql":
+        return {"enabled": True, "available": False}
+    model = f"{config.rag_embedding_provider}:{config.rag_embedding_model}"
+    coverage = await ConsultantEvidenceRetriever(
+        session, membership.organization_id,
+    ).coverage(model)
+    return {
+        "enabled": True, "available": True,
+        "independent_backfill": config.independent_backfill_enabled,
+        "coverage": coverage,
+    }
+
+
 @router.get(
     "/{opportunity_id}/roles/{role_id}/matches",
     response_model=list[CandidateMatchResponse],
@@ -493,10 +559,12 @@ async def role_matches(
 ) -> list[CandidateMatchResponse]:
     svc = service(session, membership, user)
     matches = await svc.role_matches(opportunity_id, role_id)
+    requirements = await svc.repo.requirements(role_id)
     output: list[CandidateMatchResponse] = []
     for match in matches:
         person = await session.get(Person, match.person_id)
         req_matches = await svc.repo.requirement_matches(match.id)
+        staffing_status, findings = _staffing_details(requirements, req_matches)
         output.append(
             CandidateMatchResponse(
                 id=match.id,
@@ -512,6 +580,8 @@ async def role_matches(
                 explanation=match.explanation,
                 person_name=person.display_name if person else None,
                 professional_title=person.professional_title if person else None,
+                staffing_status=staffing_status,
+                mandatory_findings=findings,
                 requirement_matches=[
                     RequirementMatchResponse.model_validate(item) for item in req_matches
                 ],
@@ -530,6 +600,10 @@ async def teams(
     svc = service(session, membership, user)
     team_rows = await svc.teams(opportunity_id)
     roles_by_id = {role.id: role for role in await svc.analysis_roles(opportunity_id)}
+    requirements_by_role = {
+        role_id: await svc.repo.requirements(role_id) for role_id in roles_by_id
+    }
+    required_slots = sum(role.quantity for role in roles_by_id.values())
     output: list[RecommendedTeamResponse] = []
     for team in team_rows:
         members = await svc.repo.team_members(team.id)
@@ -537,6 +611,10 @@ async def teams(
         for member in members:
             person = await session.get(Person, member.person_id)
             role = roles_by_id.get(member.role_id)
+            req_matches = await svc.repo.requirement_matches(member.candidate_match_id)
+            staffing_status, findings = _staffing_details(
+                requirements_by_role.get(member.role_id, []), req_matches,
+            )
             member_output.append(
                 RecommendedTeamMemberResponse(
                     id=member.id,
@@ -548,6 +626,8 @@ async def teams(
                     assignment_score=member.assignment_score,
                     person_name=person.display_name if person else None,
                     role_title=role.title if role else None,
+                    staffing_status=staffing_status,
+                    mandatory_findings=findings,
                 )
             )
         output.append(
@@ -562,6 +642,15 @@ async def teams(
                 mandatory_constraints_satisfied=team.mandatory_constraints_satisfied,
                 explanation=team.explanation,
                 members=member_output,
+                required_slots=required_slots,
+                vacancies=[
+                    StaffingVacancyResponse(
+                        role_id=role.id, role_title=role.title,
+                        quantity=role.quantity - assigned,
+                    )
+                    for role in roles_by_id.values()
+                    if (assigned := sum(m.role_id == role.id for m in members)) < role.quantity
+                ],
             )
         )
     return output
