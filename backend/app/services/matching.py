@@ -69,6 +69,7 @@ class RequirementEvaluation:
     score: float
     evidence: list[Evidence]
     explanation: str
+    relevant_unverified_evidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -257,7 +258,10 @@ class MatchingEngine:
             supporting_requirement_count=sum(
                 req.importance != RequirementImportance.INFORMATIONAL
                 and bool(results[req.id].evidence)
-                and results[req.id].status in {MatchStatus.MATCHED, MatchStatus.PARTIAL}
+                and (
+                    results[req.id].status in {MatchStatus.MATCHED, MatchStatus.PARTIAL}
+                    or results[req.id].relevant_unverified_evidence
+                )
                 for req in requirements
             ),
         )
@@ -310,6 +314,7 @@ class MatchingEngine:
                     MatchStatus.UNVERIFIED, 0.4 if matches else 0.0,
                     [Evidence("skill", item.name) for item in matches[:5]],
                     "Not every required skill is documented: " + "; ".join(missing),
+                    relevant_unverified_evidence=bool(matches),
                 )
             # Each required skill must independently satisfy its duration.
             if req.minimum_years:
@@ -323,6 +328,7 @@ class MatchingEngine:
                             MatchStatus.UNVERIFIED, 0.5,
                             [Evidence("skill", item.name) for item in relevant[:5]],
                             "Duration is not established for required skill: " + target,
+                            relevant_unverified_evidence=bool(relevant),
                         )
         if not matches:
             # Structured project/responsibility evidence is a credible reason
@@ -344,6 +350,7 @@ class MatchingEngine:
                         for item in project_hits[:5]
                     ],
                     "Project evidence supports the skill; confirm proficiency and duration.",
+                    relevant_unverified_evidence=True,
                 )
             if profile.skills or profile.projects or profile.employment:
                 return RequirementEvaluation(
@@ -367,6 +374,7 @@ class MatchingEngine:
             return RequirementEvaluation(
                 MatchStatus.UNVERIFIED, 0.55, [Evidence("skill", best.name)],
                 "Skill is recorded, but its duration is not established.",
+                relevant_unverified_evidence=True,
             )
         if req.minimum_years and years < req.minimum_years:
             ratio = min(0.9, years / req.minimum_years) if req.minimum_years else 0.0
@@ -465,6 +473,7 @@ class MatchingEngine:
                         "Degree level and field match, but required documentary "
                         "evidence is not linked."
                     ),
+                    relevant_unverified_evidence=True,
                 )
             if strength >= 0.88:
                 return RequirementEvaluation(
@@ -515,6 +524,7 @@ class MatchingEngine:
                     "The degree level is sufficient and the discipline may be related, "
                     "but equivalence to the requested field needs verification."
                 ),
+                relevant_unverified_evidence=True,
             )
 
         item = max(
@@ -574,6 +584,7 @@ class MatchingEngine:
                 min(0.78, strength),
                 [Evidence("certification", item.name, item.issuer)],
                 "Certification matches, but required documentary evidence is not linked.",
+                relevant_unverified_evidence=True,
             )
         if item.expiry_date and partial_date_is_expired(item.expiry_date):
             return RequirementEvaluation(
@@ -661,6 +672,7 @@ class MatchingEngine:
                     "are linked. Relevant assignment history exists, but the documentary "
                     "evidence must be verified."
                 ),
+                relevant_unverified_evidence=True,
             )
 
         # An absent upload is not proof that the consultant lacks the requested certificate or
@@ -835,6 +847,7 @@ class MatchingEngine:
                              for record, _ in matches[:5]],
                             "Combined relevant duration meets the threshold, but its "
                             "application to each required dimension needs verification.",
+                        relevant_unverified_evidence=True,
                         )
                     years = weakest_years
             target_strengths = [
@@ -858,6 +871,7 @@ class MatchingEngine:
                         f"Verified non-overlapping relevant experience is {years:.1f} years, "
                         "and additional relevant project evidence has no recorded dates."
                     ),
+                    relevant_unverified_evidence=True,
                 )
             return RequirementEvaluation(
                 MatchStatus.PARTIAL,
@@ -963,6 +977,7 @@ class MatchingEngine:
                         f"Verified non-overlapping relevant project duration is {years:.1f} years, "
                         "but some relevant projects have no recorded dates."
                     ),
+                    relevant_unverified_evidence=True,
                 )
             if years < req.minimum_years:
                 score = min(0.85, years / req.minimum_years)
