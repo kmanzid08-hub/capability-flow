@@ -304,7 +304,7 @@ class MatchingEngine:
             for skill in profile.skills
             if any(contains(skill.name, target) for target in targets)
         ]
-        if normalize(req.operator) == "all_of" and len(targets) > 1:
+        if normalize(req.operator).replace(" ", "_") == "all_of" and len(targets) > 1:
             missing = [
                 target for target in targets
                 if not any(contains(skill.name, target) for skill in matches)
@@ -694,7 +694,7 @@ class MatchingEngine:
 
     def _experience(self, profile: PersonProfile, req: RequirementLike) -> RequirementEvaluation:
         targets = self._targets(req)
-        operator = normalize(req.operator or "match")
+        operator = normalize(req.operator or "match").replace(" ", "_")
 
         evidence_records: list[TextEvidence] = []
         for employment_item in profile.employment:
@@ -896,7 +896,7 @@ class MatchingEngine:
         req: RequirementLike,
     ) -> RequirementEvaluation:
         targets = self._targets(req)
-        operator = normalize(req.operator or "match")
+        operator = normalize(req.operator or "match").replace(" ", "_")
         records = [
             TextEvidence(
                 source="project",
