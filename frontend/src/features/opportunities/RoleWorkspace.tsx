@@ -31,6 +31,7 @@ import type {
 import { StatusBadge } from "../../components/StatusBadge";
 import { qk } from "../../lib/queryKeys";
 import { humanize } from "./shared";
+import { staffingLabel } from "./staffing";
 function RequirementStatusIcon({
   status,
 }: {
@@ -227,10 +228,7 @@ function CandidateCard({
       ),
     );
   const evidenceConfidence = candidateEvidenceConfidence(candidate);
-  const needsVerification = candidate.requirement_matches.some(
-    (match) => match.status === "unverified" &&
-      requirements.get(match.requirement_id)?.importance === "mandatory",
-  );
+
 
   return (
     <article className="rounded-2xl border border-slate-200 bg-white p-5">
@@ -258,11 +256,9 @@ function CandidateCard({
                 Active profile
               </span>
 
-              {candidate.mandatory_failed && (
-                <span className="rounded-full bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700">
-                  Mandatory gap
-                </span>
-              )}
+              <span className={`rounded-full px-2.5 py-1 text-xs font-semibold ${candidate.staffing_status === "qualified" ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>
+                {staffingLabel(candidate.staffing_status)}
+              </span>
             </div>
 
             <p className="mt-1 text-sm text-slate-500">
@@ -342,13 +338,23 @@ function CandidateCard({
                 Result
               </p>
               <p className="mt-1 font-semibold">
-                {candidate.mandatory_failed
-                  ? "Has critical gap"
-                  : needsVerification ? "Evidence needs review" : "No recorded mandatory gap"}
+                {staffingLabel(candidate.staffing_status)}
               </p>
             </div>
           </div>
 
+          {!!candidate.mandatory_findings?.length && (
+            <div className="mb-4 rounded-xl bg-slate-50 p-3 text-sm">
+              <p className="font-medium">Mandatory items to resolve</p>
+              <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-slate-600">
+                {candidate.mandatory_findings.map((finding, i) => (
+                  <li key={i}>{finding.label} — {humanize(finding.status)}
+                    {finding.explanation && `: ${finding.explanation}`}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {candidate.explanation && (
             <p className="mb-4 text-sm leading-6 text-slate-600">
               {candidate.explanation}
