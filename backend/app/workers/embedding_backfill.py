@@ -28,7 +28,8 @@ _LOCK_ID = 741039217
 def backfill_delay(interval: int, failures: int, max_cooldown: int) -> int:
     if not failures:
         return interval
-    return min(max_cooldown, max(600, interval * 2 ** min(failures, 12)))
+    multiplier = 1 << min(max(0, failures), 12)
+    return min(max_cooldown, max(600, interval * multiplier))
 
 
 async def backfill_once(
