@@ -81,6 +81,7 @@ class CandidateEvaluation:
     mandatory_unverified: bool
     requirement_results: dict[uuid.UUID, RequirementEvaluation]
     role_relevance_score: float = 0.0
+    supporting_requirement_count: int | None = None
 
 
 @dataclass
@@ -253,6 +254,12 @@ class MatchingEngine:
             mandatory_unverified=mandatory_unverified,
             requirement_results=results,
             role_relevance_score=round(relevance, 4),
+            supporting_requirement_count=sum(
+                req.importance != RequirementImportance.INFORMATIONAL
+                and bool(results[req.id].evidence)
+                and results[req.id].status in {MatchStatus.MATCHED, MatchStatus.PARTIAL}
+                for req in requirements
+            ),
         )
 
     def evaluate_requirement(
@@ -293,23 +300,50 @@ class MatchingEngine:
             for skill in profile.skills
             if any(contains(skill.name, target) for target in targets)
         ]
+        if normalize(req.operator) == "all_of" and len(targets) > 1:
+            missing = [
+                target for target in targets
+                if not any(contains(skill.name, target) for skill in matches)
+            ]
+            if missing:
+                return RequirementEvaluation(
+                    MatchStatus.UNVERIFIED, 0.4 if matches else 0.0,
+                    [Evidence("skill", item.name) for item in matches[:5]],
+                    "Not every required skill is documented: " + "; ".join(missing),
+                )
+            # Each required skill must independently satisfy its duration.
+            if req.minimum_years:
+                for target in targets:
+                    relevant = [skill for skill in matches if contains(skill.name, target)]
+                    if not any(
+                        (skill.years_experience or 0) >= req.minimum_years
+                        for skill in relevant
+                    ):
+                        return RequirementEvaluation(
+                            MatchStatus.UNVERIFIED, 0.5,
+                            [Evidence("skill", item.name) for item in relevant[:5]],
+                            "Duration is not established for required skill: " + target,
+                        )
         if not matches:
-            # Project text is useful evidence, but it is partial because
-            # it is not structured skill evidence.
+            # Structured project/responsibility evidence is a credible reason
+            # to verify a skill even when no standalone skill record exists.
             project_hits = [
                 project
                 for project in profile.projects
-                if any(contains(project.skills_summary, target) for target in targets)
+                if any(best_strength(
+                    (project.skills_summary, project.responsibilities, project.description,
+                     project.role, project.outcomes), target
+                ) >= 0.75 for target in targets)
             ]
             if project_hits:
                 return RequirementEvaluation(
-                    MatchStatus.PARTIAL,
+                    MatchStatus.UNVERIFIED,
                     0.65,
                     [
-                        Evidence("project", item.project_name, item.skills_summary)
+                        Evidence("project", item.project_name, item.skills_summary or item.role)
                         for item in project_hits[:5]
                     ],
-                    "The skill appears in project evidence but not as a structured skill record.",
+                    "Project evidence supports the skill; confirm proficiency and duration.",
                 )
             if profile.skills or profile.projects or profile.employment:
                 return RequirementEvaluation(
@@ -322,13 +356,18 @@ class MatchingEngine:
                     ),
                 )
             return RequirementEvaluation(
-                MatchStatus.MISSING,
+                MatchStatus.UNVERIFIED,
                 0.0,
                 [],
-                "No skill evidence is recorded for this person.",
+                "No skill evidence is recorded; the qualification is unknown.",
             )
         best = max(matches, key=lambda skill: skill.years_experience or 0)
         years = best.years_experience or 0.0
+        if req.minimum_years and best.years_experience is None:
+            return RequirementEvaluation(
+                MatchStatus.UNVERIFIED, 0.55, [Evidence("skill", best.name)],
+                "Skill is recorded, but its duration is not established.",
+            )
         if req.minimum_years and years < req.minimum_years:
             ratio = min(0.9, years / req.minimum_years) if req.minimum_years else 0.0
             return RequirementEvaluation(
@@ -364,10 +403,15 @@ class MatchingEngine:
         ]
         if not level_eligible:
             return RequirementEvaluation(
-                MatchStatus.MISSING,
+                MatchStatus.MISSING if profile.education else MatchStatus.UNVERIFIED,
                 0.0,
-                [],
-                "No education record meets the required degree level.",
+                [
+                    Evidence("education", item.degree_name or item.degree_level.value,
+                             item.field_of_study)
+                    for item in profile.education[:3]
+                ],
+                "No recorded degree meets the required level."
+                if profile.education else "No education evidence recorded; verify the CV.",
             )
 
         if not targets:
@@ -517,10 +561,10 @@ class MatchingEngine:
                     "Certification records exist, but none supports the requested credential.",
                 )
             return RequirementEvaluation(
-                MatchStatus.MISSING,
+                MatchStatus.UNVERIFIED,
                 0.0,
                 [],
-                "No certification evidence is recorded for this person.",
+                "No certification evidence recorded; verify supporting credentials.",
             )
         item, strength = max(matches, key=lambda pair: pair[1])
         linked_documents = [doc for doc in profile.documents if doc.certification_id == item.id]
@@ -721,7 +765,7 @@ class MatchingEngine:
                 default=0.0,
             )
             return RequirementEvaluation(
-                MatchStatus.UNVERIFIED if near >= 0.55 else MatchStatus.MISSING,
+                MatchStatus.UNVERIFIED,
                 0.45 if near >= 0.55 else 0.1,
                 [],
                 "Professional evidence does not confirm every required experience dimension.",
@@ -744,15 +788,10 @@ class MatchingEngine:
 
         if not matches:
             return RequirementEvaluation(
-                MatchStatus.MISSING
-                if req.importance == RequirementImportance.MANDATORY
-                else MatchStatus.UNVERIFIED,
-                0.1 if req.importance == RequirementImportance.MANDATORY else 0.3,
+                MatchStatus.UNVERIFIED,
+                0.1,
                 [],
-                (
-                    "Professional history exists, but it does not evidence the requested "
-                    "experience area."
-                ),
+                "Recorded history does not establish the requested experience area.",
             )
 
         leadership_required = requirement_needs_leadership(req.label)
@@ -773,6 +812,17 @@ class MatchingEngine:
         minimum = req.minimum_years or 0.0
         undated = [record for record, _ in matches if not record.start_date]
         if operator == "all_of" and targets:
+            # A union of years across unrelated dimensions must not satisfy a
+            # minimum which applies to every required experience dimension.
+            if minimum:
+                per_target_years = [
+                    unique_duration_months(
+                        (record.start_date, record.end_date)
+                        for record, _ in strengths_by_target[target]
+                    ) / 12
+                    for target in targets
+                ]
+                years = min(per_target_years)
             target_strengths = [
                 max((score for _, score in strengths_by_target[target]), default=0.0)
                 for target in targets
@@ -943,7 +993,7 @@ class MatchingEngine:
                 "Project history exists, but none supports the requested project domain.",
             )
         return RequirementEvaluation(
-            MatchStatus.MISSING, 0.0, [], "No project evidence is recorded for this person."
+            MatchStatus.UNVERIFIED, 0.0, [], "No project evidence recorded; verify the CV."
         )
 
     def _sector(self, profile: PersonProfile, req: RequirementLike) -> RequirementEvaluation:
