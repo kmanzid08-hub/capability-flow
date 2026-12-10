@@ -231,24 +231,25 @@ class TeamOptimizer:
         beam: list[tuple[list[TeamAssignment], set[object], int, float]] = [
             ([], set(), 0, 0.0)
         ]
-        for role_id, title, candidates in slots:
-            def expansions() -> Iterable[
-                tuple[list[TeamAssignment], set[object], int, float]
-            ]:
-                for assignments, used, verified, score in beam:
-                    yield assignments, used, verified, score
-                    for candidate in candidates:
-                        if candidate.person.id in used:
-                            continue
-                        yield (
-                            [*assignments, TeamAssignment(role_id, title, candidate)],
-                            {*used, candidate.person.id},
-                            verified + int(not candidate.mandatory_unverified),
-                            score + candidate.score,
-                        )
+        def expansions(
+            states: list[tuple[list[TeamAssignment], set[object], int, float]],
+            role_id: object, title: str, candidates: list[CandidateEvaluation],
+        ) -> Iterable[tuple[list[TeamAssignment], set[object], int, float]]:
+            for assignments, used, verified, score in states:
+                yield assignments, used, verified, score
+                for candidate in candidates:
+                    if candidate.person.id in used:
+                        continue
+                    yield (
+                        [*assignments, TeamAssignment(role_id, title, candidate)],
+                        {*used, candidate.person.id},
+                        verified + int(not candidate.mandatory_unverified),
+                        score + candidate.score,
+                    )
 
+        for role_id, title, candidates in slots:
             beam = nlargest(
-                self.beam_width, expansions(),
+                self.beam_width, expansions(beam, role_id, title, candidates),
                 key=lambda item: (item[2], len(item[0]), item[3]),
             )
 
