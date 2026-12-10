@@ -4,7 +4,9 @@ from typing import cast
 
 from app.services.consultant_retrieval import (
     evidence_records,
+    labeled_retrieval_metrics,
     query_terms,
+    shortlist_metrics,
     summarize_shadow_recall,
 )
 from app.services.matching import PersonProfile
@@ -80,3 +82,23 @@ def test_shadow_recall_never_modifies_baseline_rankings() -> None:
     baseline = [a, b, c]
     assert summarize_shadow_recall(baseline, {a, c}) == (2, 3)
     assert baseline == [a, b, c]
+
+
+def test_shortlist_budgets_show_gains_hidden_at_large_cutoffs() -> None:
+    a, b, c, d = (uuid.uuid4() for _ in range(4))
+    rows = shortlist_metrics(
+        [a, b], [c, a, d, b], [a, b, c, d], eligible={a, b}, cutoffs=(2, 4),
+    )
+    assert rows[0]["lexical_retained"] == 1
+    assert rows[0]["hybrid_retained"] == 2
+    assert rows[0]["hybrid_eligible"] == 2
+    assert rows[1]["lexical_retained"] == rows[1]["hybrid_retained"] == 2
+
+
+def test_independent_labels_exclude_unjudged_people_from_precision_denominator() -> None:
+    a, b, c, d = (uuid.uuid4() for _ in range(4))
+    result = labeled_retrieval_metrics([a, b, c], {a: True, b: False, d: True}, 3)
+    assert result == {
+        "retrieved": 3, "judged_retrieved": 2, "relevant_retrieved": 1,
+        "total_judged": 3, "total_relevant": 2,
+    }
