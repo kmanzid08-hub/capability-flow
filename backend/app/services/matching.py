@@ -847,7 +847,7 @@ class MatchingEngine:
                              for record, _ in matches[:5]],
                             "Combined relevant duration meets the threshold, but its "
                             "application to each required dimension needs verification.",
-                        relevant_unverified_evidence=True,
+                            relevant_unverified_evidence=True,
                         )
                     years = weakest_years
             target_strengths = [
