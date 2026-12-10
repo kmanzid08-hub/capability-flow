@@ -91,8 +91,15 @@ class TeamConstraintAssessment:
 
 def _candidate_rank_key(
     item: CandidateEvaluation,
-) -> tuple[bool, bool, float, float]:
+) -> tuple[int, bool, bool, float, float]:
+    support = getattr(item, "supporting_requirement_count", None)
+    priority = (
+        {"qualified": 3, "verification": 2, "partial": 1, "unsupported": 0}[
+            staffing_class(item)
+        ] if support is not None else 1
+    )
     return (
+        priority,
         not item.mandatory_failed,
         not item.mandatory_unverified,
         float(item.score),
@@ -1338,7 +1345,14 @@ class OpportunityService:
                             requirement_id=requirement.id,
                             status=result.status,
                             score=result.score,
-                            evidence_json=[item.as_json() for item in result.evidence],
+                            evidence_json=[
+                                {
+                                    **item.as_json(),
+                                    **({"supports_requirement": True}
+                                       if result.relevant_unverified_evidence else {}),
+                                }
+                                for item in result.evidence
+                            ],
                             explanation=result.explanation,
                         )
                     )
