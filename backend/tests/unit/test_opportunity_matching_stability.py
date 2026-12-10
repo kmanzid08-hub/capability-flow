@@ -3,7 +3,12 @@ from typing import cast
 
 from app.services.matching import CandidateEvaluation
 from app.services.opportunities import _retain_top_candidate_evaluations
-from app.services.team_optimizer import RoleCandidateSet, TeamOptimizer, distinct_assignments
+from app.services.team_optimizer import (
+    RoleCandidateSet,
+    TeamOptimizer,
+    distinct_assignments,
+    staffing_class,
+)
 
 
 def _evaluation(
@@ -13,6 +18,7 @@ def _evaluation(
     mandatory_failed: bool = False,
     mandatory_unverified: bool = False,
     role_relevance_score: float = 0.0,
+    supporting_requirement_count: int | None = None,
 ) -> CandidateEvaluation:
     return cast(
         CandidateEvaluation,
@@ -25,6 +31,7 @@ def _evaluation(
             mandatory_unverified=mandatory_unverified,
             requirement_results={},
             role_relevance_score=role_relevance_score,
+            supporting_requirement_count=supporting_requirement_count,
         ),
     )
 
@@ -107,3 +114,58 @@ def test_distinct_coverage_finds_alternating_path_and_excludes_unverified() -> N
     verified = distinct_assignments(roles, verified_only=True)
     assert len(verified) == 2
     assert {item.candidate.person.id for item in verified} == {1, 2}
+
+
+def test_credible_staffing_leaves_a_two_percent_candidate_unassigned() -> None:
+    strong = _evaluation(1, 84, supporting_requirement_count=3)
+    weak = _evaluation(2, 2, mandatory_failed=True, supporting_requirement_count=0)
+    partial = _evaluation(3, 90, mandatory_failed=True, supporting_requirement_count=3)
+    roles = [
+        RoleCandidateSet("finance", "Finance", 1, [strong]),
+        RoleCandidateSet("regulatory", "Regulatory", 1, [weak, partial]),
+    ]
+    options = TeamOptimizer().build_credible(roles)
+    assert options
+    assert all(len(option.assignments) == 1 for option in options)
+    assert options[0].assignments[0].role_id == "finance"
+    assert not options[0].mandatory_constraints_satisfied
+    assert staffing_class(weak) == "unsupported"
+    assert staffing_class(partial) == "partial"
+
+
+def test_credible_staffing_retains_evidence_backed_unverified_candidates() -> None:
+    strong = _evaluation(1, 80, supporting_requirement_count=2)
+    potential = _evaluation(
+        2, 84, mandatory_unverified=True, supporting_requirement_count=1,
+    )
+    unsupported = _evaluation(
+        3, 99, mandatory_unverified=True, supporting_requirement_count=0,
+    )
+    roles = [
+        RoleCandidateSet("a", "A", 1, [strong]),
+        RoleCandidateSet("b", "B", 1, [unsupported, potential]),
+    ]
+    option = TeamOptimizer().build_credible(roles, 1)[0]
+    assert {a.candidate.person.id for a in option.assignments} == {1, 2}
+    assert not option.mandatory_constraints_satisfied
+    assert staffing_class(potential) == "verification"
+    candidates = [unsupported, potential, strong]
+    _retain_top_candidate_evaluations(candidates, 3)
+    assert [candidate.person.id for candidate in candidates] == [1, 2, 3]
+
+
+def test_no_positive_evidence_produces_no_staffing_plan() -> None:
+    candidate = _evaluation(1, 60, mandatory_unverified=True, supporting_requirement_count=0)
+    assert TeamOptimizer().build_credible([RoleCandidateSet("a", "A", 1, [candidate])]) == []
+
+
+def test_credible_staffing_never_duplicates_a_person() -> None:
+    a = _evaluation(1, 99, supporting_requirement_count=2)
+    b = _evaluation(2, 90, supporting_requirement_count=2)
+    result = TeamOptimizer().build_credible([
+        RoleCandidateSet("a", "A", 1, [a, b]),
+        RoleCandidateSet("b", "B", 1, [a]),
+    ], 1)[0]
+    assert len(result.assignments) == 2
+    assert {member.candidate.person.id for member in result.assignments} == {1, 2}
+    assert result.mandatory_constraints_satisfied
