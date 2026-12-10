@@ -502,9 +502,10 @@ def _staffing_details(
         result = by_id.get(requirement.id)
         if requirement.importance == RequirementImportance.INFORMATIONAL:
             continue
-        if result is not None and result.evidence_json and result.status in {
-            MatchStatus.MATCHED, MatchStatus.PARTIAL,
-        }:
+        if result is not None and result.evidence_json and (
+            result.status in {MatchStatus.MATCHED, MatchStatus.PARTIAL}
+            or any(item.get("supports_requirement") is True for item in result.evidence_json)
+        ):
             supported = True
         if requirement.importance != RequirementImportance.MANDATORY:
             continue
