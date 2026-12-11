@@ -69,3 +69,9 @@ def test_similar_assignment_certificates_are_documents_not_credentials() -> None
 def test_professional_certification_remains_certification() -> None:
     requirement = _req("certification", "PMP certification")
     assert normalize_requirement_type(requirement) == RequirementType.CERTIFICATION
+
+
+def test_written_certificate_count_is_preserved() -> None:
+    requirement = _req("document", "Two completion certificates for advisory work")
+    # Explicit tender count must not silently default to one.
+    assert normalize_requirement_minimum_count(requirement) == 2
