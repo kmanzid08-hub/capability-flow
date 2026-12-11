@@ -147,7 +147,17 @@ def normalize_requirement_minimum_count(requirement: Any) -> int | None:
         return None
     label = str(getattr(requirement, "label", "") or "")
     match = _COUNT_RE.search(label)
-    return int(match.group(1)) if match else None
+    if match:
+        return int(match.group(1))
+    written = re.search(
+        r"\b(one|two|three|four|five|six|seven|eight|nine|ten)"
+        r"\s*(?:\(\d+\))?\s+(?:similar\s+)?(?:assignment\s+)?"
+        r"(?:certificates?|references?|letters?|documents?)\b",
+        label, re.I,
+    )
+    counts = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+              "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+    return counts[written.group(1).lower()] if written else None
 
 
 def _infer_operator(label: str, targets: list[str], current: str) -> str:
