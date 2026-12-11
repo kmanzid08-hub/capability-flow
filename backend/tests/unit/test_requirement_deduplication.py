@@ -1,6 +1,9 @@
 from app.schemas.opportunity import ExtractedOpportunity
 from app.services.requirement_deduplication import reconcile_duplicate_requirements
-from app.services.requirement_normalization import normalize_requirement_fields
+from app.services.requirement_normalization import (
+    normalize_requirement_fields,
+    normalize_requirement_type,
+)
 from app.services.source_grounding import reconcile_preferred_requirements
 
 DEGREE = (
@@ -104,3 +107,15 @@ def test_same_excerpt_does_not_merge_distinct_subjects_or_compound_operators() -
     ])
     result, count = reconcile_duplicate_requirements(original, quote)
     assert count == 0 and result == original
+
+
+def test_certificate_mention_does_not_replace_duration_requirement() -> None:
+    req = _opportunity([{
+        "requirement_type": "experience",
+        "label": (
+            "Seven years of advisory experience demonstrated by certificates of rendered services"
+        ),
+        "minimum_years": 7,
+        "source_excerpt": CERT,
+    }]).roles[0].requirements[0]
+    assert normalize_requirement_type(req).value == "experience"
