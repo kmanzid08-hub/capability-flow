@@ -11,6 +11,7 @@ import logging
 import uuid
 
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
 from app.core.opportunity_config import (
@@ -20,6 +21,7 @@ from app.core.opportunity_config import (
 from app.db.session import AsyncSessionLocal
 from app.services.ai_provider_health import classify_provider_failure
 from app.services.consultant_retrieval import ConsultantEvidenceRetriever
+from app.services.matching import MatchingEngine
 
 logger = logging.getLogger(__name__)
 # Unique application advisory-lock namespace, held for one bounded batch only.
@@ -47,6 +49,69 @@ def failure_cooldown(
     return disposition.kind, base
 
 
+async def foreground_busy(session: AsyncSession) -> bool:
+    return bool(await session.scalar(text(
+        "SELECT EXISTS (SELECT 1 FROM ai_jobs "
+        "WHERE status='RUNNING' OR (status IN ('QUEUED','RETRYING') "
+        "AND available_at<=now()))"
+    )))
+
+
+async def synchronize_evidence_once(config: OpportunityIntelligenceSettings) -> tuple[int, int]:
+    """Discover all active tenants, even ones with no previous tender analysis.
+
+    This maintenance pass is independent of provider credentials/cooldowns.
+    Only structured evidence is synchronized; no raw document/contact data.
+    """
+    model = f"{config.rag_embedding_provider}:{config.rag_embedding_model}"
+    changed = reused = 0
+    async with AsyncSessionLocal() as lease:
+        if lease.bind is None or lease.bind.dialect.name != "postgresql":
+            return 0, 0
+        if not await lease.scalar(
+            text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": _LOCK_ID},
+        ):
+            return 0, 0
+        if await foreground_busy(lease):
+            return 0, 0
+        orgs = list(await lease.scalars(text(
+            "SELECT DISTINCT o.id FROM organizations o JOIN people p "
+            "ON p.organization_id=o.id WHERE o.status='ACTIVE' "
+            "AND p.profile_status != 'ARCHIVED' ORDER BY o.id"
+        )))
+        for org in orgs:
+            if await foreground_busy(lease):
+                break
+            org_id = uuid.UUID(str(org))
+            async with AsyncSessionLocal() as session:
+                profiles = await MatchingEngine(session, org_id).load_profiles()
+                retriever = ConsultantEvidenceRetriever(session, org_id)
+                changed += await retriever.refresh(profiles)
+                await session.commit()
+                reused += await retriever.recycle_embeddings(model, limit=500)
+        return changed, reused
+
+
+async def run_evidence_sync(stop: asyncio.Event) -> None:
+    config = get_opportunity_intelligence_settings()
+    logger.info("Independent evidence synchronization started")
+    while not stop.is_set():
+        try:
+            changed, reused = await synchronize_evidence_once(config)
+            logger.info(
+                "Independent evidence synchronization: changed=%s reused_vectors=%s",
+                changed, reused,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Independent evidence synchronization failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=config.rag_sync_interval_seconds)
+        except TimeoutError:
+            pass
+
+
 async def backfill_once(
     config: OpportunityIntelligenceSettings, api_key: str,
 ) -> int:
@@ -60,12 +125,7 @@ async def backfill_once(
         )
         if not locked:
             return 0
-        busy = await lease.scalar(text(
-            "SELECT EXISTS (SELECT 1 FROM ai_jobs "
-            "WHERE status='RUNNING' OR (status IN ('QUEUED','RETRYING') "
-            "AND available_at<=now()))"
-        ))
-        if busy:
+        if await foreground_busy(lease):
             return 0
         # Choose the tenant least recently served. Active profiles and tenants only.
         org = await lease.scalar(text(
@@ -84,6 +144,11 @@ async def backfill_once(
 
         async with AsyncSessionLocal() as session:
             retriever = ConsultantEvidenceRetriever(session, uuid.UUID(str(org)))
+            reused = await retriever.recycle_embeddings(
+                model, limit=config.rag_backfill_batch_size,
+            )
+            if reused:
+                return reused
             count = await asyncio.wait_for(
                 retriever.embed_missing(
                     api_key=api_key,
