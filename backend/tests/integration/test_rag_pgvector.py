@@ -94,7 +94,10 @@ async def test_tenant_isolation_person_level_retrieval_and_vector_similarity(
             assert {hit.person_id for hit in semantic_hits} == {first, second}
             await session.rollback()
 
+            sent: list[str] = []
+
             async def fake_embeddings(texts: list[str], **_kwargs: object) -> list[list[float]]:
+                sent.extend(texts)
                 return [[1.0] + [0.0] * 1535 for _ in texts]
 
             monkeypatch.setattr(
@@ -106,6 +109,7 @@ async def test_tenant_isolation_person_level_retrieval_and_vector_similarity(
                 api_key="mock", model="fair-test", batch_size=2, max_batches=1,
             )
             assert updated == 2
+            assert sent == ["soil testing laboratory"]
             coverage = await retriever.coverage("gemini:fair-test")
             assert coverage == {
                 "records": 9, "people": 2, "embedded_records": 2, "embedded_people": 2,
@@ -116,9 +120,19 @@ async def test_tenant_isolation_person_level_retrieval_and_vector_similarity(
             )
             assert updated == 2
             assert (await retriever.coverage("gemini:fair-test"))["embedded_records"] == 4
+            assert sent == ["soil testing laboratory", "unrelated"]
+            # Existing exact same-model text can finish the remaining records
+            # without another provider call. No cross-tenant reuse.
+            reused = await retriever.recycle_embeddings("gemini:fair-test")
+            assert reused == 5
+            assert (await retriever.coverage("gemini:fair-test"))["embedded_records"] == 9
+            assert sent == ["soil testing laboratory", "unrelated"]
             await session.rollback()
             assert (await ConsultantEvidenceRetriever(
                 session, org_two,
             ).coverage("gemini:fair-test"))["embedded_records"] == 0
+            assert await ConsultantEvidenceRetriever(
+                session, org_two,
+            ).recycle_embeddings("gemini:fair-test") == 0
     finally:
         await engine.dispose()
