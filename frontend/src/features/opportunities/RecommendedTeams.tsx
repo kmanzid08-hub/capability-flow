@@ -221,7 +221,7 @@ export function RecommendedTeams({
                         </summary>
                         <ul className="mt-2 list-disc space-y-2 pl-4">
                           {member.mandatory_findings.map((finding, i) => (
-                            <li key={i}><strong>{finding.label}</strong> — {finding.status.replaceAll("_", " ")}
+                            <li key={i}><strong>{finding.label}</strong> — {finding.reason ?? finding.status.replaceAll("_", " ")}
                               {finding.explanation && <p className="mt-1">{finding.explanation}</p>}
                             </li>
                           ))}
