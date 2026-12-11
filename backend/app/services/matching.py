@@ -1,5 +1,6 @@
 import re
 import uuid
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -164,18 +165,44 @@ class MatchingEngine:
                 select(PersonDocument).where(PersonDocument.person_id.in_(person_ids))
             )
         )
+        skill_map: dict[uuid.UUID, list[PersonSkill]] = defaultdict(list)
+        education_map: dict[uuid.UUID, list[PersonEducation]] = defaultdict(list)
+        cert_map: dict[uuid.UUID, list[PersonCertification]] = defaultdict(list)
+        job_map: dict[uuid.UUID, list[EmploymentExperience]] = defaultdict(list)
+        project_map: dict[uuid.UUID, list[ProjectExperience]] = defaultdict(list)
+        doc_map: dict[uuid.UUID, list[PersonDocument]] = defaultdict(list)
+        for skill in skills:
+            skill_map[skill.person_id].append(skill)
+        for degree in education:
+            education_map[degree.person_id].append(degree)
+        for cert in certifications:
+            cert_map[cert.person_id].append(cert)
+        for job in employment:
+            job_map[job.person_id].append(job)
+        for project in projects:
+            project_map[project.person_id].append(project)
+        for document in documents:
+            doc_map[document.person_id].append(document)
         return [
             PersonProfile(
                 person=person,
-                skills=[item for item in skills if item.person_id == person.id],
-                education=[item for item in education if item.person_id == person.id],
-                certifications=[item for item in certifications if item.person_id == person.id],
-                employment=[item for item in employment if item.person_id == person.id],
-                projects=[item for item in projects if item.person_id == person.id],
-                documents=[item for item in documents if item.person_id == person.id],
+                skills=skill_map[person.id],
+                education=education_map[person.id],
+                certifications=cert_map[person.id],
+                employment=job_map[person.id],
+                projects=project_map[person.id],
+                documents=doc_map[person.id],
             )
             for person in people
         ]
+
+    def evaluate_batch(
+        self,
+        profiles: Sequence[PersonProfile],
+        requirements: Sequence[RequirementLike],
+        role_title: str | None = None,
+    ) -> list[CandidateEvaluation]:
+        return [self.evaluate(profile, requirements, role_title) for profile in profiles]
 
     def evaluate(
         self,
