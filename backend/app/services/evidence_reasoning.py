@@ -45,7 +45,7 @@ _SHARED = re.compile(
 )
 
 
-@lru_cache(maxsize=2048)
+@lru_cache(maxsize=8192)
 def canonical_phrase(value: str) -> str:
     value = normalize_text(value)
     value = re.sub(r"\boperational expenditure\b", "operating expenditure", value)
@@ -130,7 +130,19 @@ def component_groups(
     return groups or [targets or [clean]]
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=4096)
+def _safe_clauses(text: str, require_action: bool = False) -> tuple[str, ...]:
+    """Parse a field once even when it is evaluated against many requirements."""
+    return tuple(
+        clause.strip() for clause in _CLAUSE.split(text)
+        if clause.strip()
+        and not _NEGATIVE.search(clause)
+        and not _UNCERTAIN.search(clause)
+        and (not require_action or _ACTION.search(clause))
+    )
+
+
+@lru_cache(maxsize=16384)
 def positive_clause(
     text: str | None, target: str, *, require_action: bool = False,
 ) -> tuple[float, str | None]:
@@ -138,14 +150,9 @@ def positive_clause(
     if not text or not target:
         return 0.0, None
     best: tuple[float, str | None] = (0.0, None)
-    for raw in _CLAUSE.split(text):
-        clause = raw.strip()
-        if not clause or _NEGATIVE.search(clause) or _UNCERTAIN.search(clause):
-            continue
-        if require_action and not _ACTION.search(clause):
-            continue
+    needle = canonical_phrase(target)
+    for clause in _safe_clauses(text, require_action):
         haystack = canonical_phrase(clause)
-        needle = canonical_phrase(target)
         score = semantic_strength(haystack, needle)
         # Approximate overlap alone is review evidence. Full positive strength
         # requires all requested terms or an explicit recognized equivalent.
@@ -195,6 +202,13 @@ def scoped_experience_targets(
     return primary, additional
 
 
+@lru_cache(maxsize=4096)
+def _joined_context(texts: tuple[str | None, ...]) -> str:
+    return canonical_phrase(" ".join(
+        clause for value in texts if value for clause in _safe_clauses(value)
+    ))
+
+
 def record_strength(texts: tuple[str | None, ...], target: str) -> float:
     """Score evidence within one assignment, without joining unrelated CVs.
 
@@ -221,12 +235,6 @@ def record_strength(texts: tuple[str | None, ...], target: str) -> float:
             scores.append(direct)
             continue
         # Do not concatenate negative or hypothetical claims into positive evidence.
-        safe = [
-            clause.strip()
-            for value in texts if value
-            for clause in _CLAUSE.split(value)
-            if clause.strip() and not _NEGATIVE.search(clause) and not _UNCERTAIN.search(clause)
-        ]
-        joined = semantic_strength(canonical_phrase(" ".join(safe)), canonical_phrase(alternative))
+        joined = semantic_strength(_joined_context(texts), canonical_phrase(alternative))
         scores.append(max(direct, min(0.84, joined)))
     return max(scores, default=0.0)
