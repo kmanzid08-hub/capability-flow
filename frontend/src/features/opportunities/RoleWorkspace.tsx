@@ -112,7 +112,7 @@ function RequirementResultRow({
                 "informational",
               )}{" "}
               · {Math.round(match.score * 100)}%
-              satisfied
+              evidence fit
             </p>
           </div>
         </div>
