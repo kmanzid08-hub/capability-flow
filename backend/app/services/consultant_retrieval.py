@@ -4,6 +4,7 @@ This never certifies qualification. Retrieval scores are used only to select
 candidates for the existing deterministic, evidence-backed matching engine.
 """
 import hashlib
+import json
 import logging
 import re
 import uuid
@@ -209,6 +210,44 @@ class ConsultantEvidenceRetriever:
             raise ValueError("Embedding provider returned an invalid vector count or dimension")
         return [list(vector) for vector in vectors if vector is not None]
 
+    async def recycle_embeddings(self, model_id: str, *, limit: int = 500) -> int:
+        """Reuse only exact text and model matches inside the same active tenant.
+
+        No provider request is made. Content/hash guards protect concurrent edits.
+        Source and destination must both belong to non-archived profiles.
+        """
+        rows = await self.session.execute(
+            text(
+                "WITH pending AS MATERIALIZED ("
+                "SELECT e.person_id, e.evidence_type, e.evidence_id, e.content_hash, e.content "
+                "FROM consultant_evidence_index e JOIN people p "
+                "ON p.id=e.person_id AND p.organization_id=e.organization_id "
+                "WHERE e.organization_id=:org AND p.profile_status != 'ARCHIVED' "
+                "AND (e.embedding IS NULL OR e.embedding_model IS DISTINCT FROM :model)"
+                "), reusable AS ("
+                "SELECT pending.*, source.embedding FROM pending JOIN LATERAL ("
+                "SELECT s.embedding FROM consultant_evidence_index s JOIN people p "
+                "ON p.id=s.person_id AND p.organization_id=s.organization_id "
+                "WHERE s.organization_id=:org AND p.profile_status != 'ARCHIVED' "
+                "AND s.embedding IS NOT NULL AND s.embedding_model=:model "
+                "AND s.content_hash=pending.content_hash AND s.content=pending.content "
+                "LIMIT 1"
+                ") source ON true ORDER BY pending.person_id, pending.evidence_id LIMIT :limit"
+                ") UPDATE consultant_evidence_index e SET embedding=reusable.embedding, "
+                "embedding_model=:model, updated_at=now() FROM reusable "
+                "WHERE e.organization_id=:org AND e.person_id=reusable.person_id "
+                "AND e.evidence_type=reusable.evidence_type AND e.evidence_id=reusable.evidence_id "
+                "AND e.content_hash=reusable.content_hash AND e.content=reusable.content "
+                "AND (e.embedding IS NULL OR e.embedding_model IS DISTINCT FROM :model) "
+                "AND EXISTS (SELECT 1 FROM people p WHERE p.id=e.person_id "
+                "AND p.organization_id=e.organization_id AND p.profile_status != 'ARCHIVED') "
+                "RETURNING e.evidence_id"
+            ), {"org": self.organization_id, "model": model_id, "limit": max(1, limit)},
+        )
+        count = len(list(rows))
+        await self.session.commit()
+        return count
+
     async def embed_missing(
         self,
         *,
@@ -253,37 +292,40 @@ class ConsultantEvidenceRetriever:
         completed = 0
         for offset in range(0, len(rows), batch_size):
             batch = rows[offset : offset + batch_size]
+            # Identical content in a batch needs one provider vector, not one
+            # provider request per evidence row. Keep individual evidence identities.
+            unique = list(dict.fromkeys(item.content for item in batch))
             vectors = await self._embeddings(
-                [item.content for item in batch],
-                api_key=api_key,
-                provider=provider,
-                model=model,
+                unique, api_key=api_key, provider=provider, model=model,
                 task="RETRIEVAL_DOCUMENT",
             )
-            for item, vector in zip(batch, vectors, strict=True):
-                literal = "[" + ",".join(str(value) for value in vector) + "]"
-                updated = await self.session.execute(
-                    text(
-                        "UPDATE consultant_evidence_index "
-                        "SET embedding=CAST(:embedding AS vector), "
-                        "embedding_model=:model, updated_at=now() "
-                        "WHERE organization_id=:org AND person_id=:person "
-                        "AND evidence_type=:kind AND evidence_id=:evidence "
-                        "AND content_hash=:digest "
-                        "AND EXISTS (SELECT 1 FROM people p "
-                        "WHERE p.id=:person AND p.organization_id=:org "
-                        "AND p.profile_status != 'ARCHIVED') "
-                        "AND (embedding IS NULL OR embedding_model IS DISTINCT FROM :model) "
-                        "RETURNING evidence_id"
-                    ),
-                    {
-                        "org": self.organization_id, "person": item.person_id,
-                        "kind": item.evidence_type, "evidence": item.evidence_id,
-                        "model": model_id, "embedding": literal, "digest": item.content_hash,
-                    },
-                )
-                if updated.first() is not None:
-                    completed += 1
+            by_content = dict(zip(unique, vectors, strict=True))
+            updates = [
+                {
+                    "person": str(item.person_id), "kind": item.evidence_type,
+                    "evidence": str(item.evidence_id), "digest": item.content_hash,
+                    "content": item.content,
+                    "vector": "[" + ",".join(str(v) for v in by_content[item.content]) + "]",
+                }
+                for item in batch
+            ]
+            updated = await self.session.execute(
+                text(
+                    "UPDATE consultant_evidence_index e "
+                    "SET embedding=CAST(u.vector AS vector), embedding_model=:model, "
+                    "updated_at=now() FROM jsonb_to_recordset(CAST(:updates AS jsonb)) "
+                    "AS u(person uuid, kind text, evidence uuid, digest text, content text, "
+                    "vector text) WHERE e.organization_id=:org AND e.person_id=u.person "
+                    "AND e.evidence_type=u.kind AND e.evidence_id=u.evidence "
+                    "AND e.content_hash=u.digest AND e.content=u.content "
+                    "AND EXISTS (SELECT 1 FROM people p WHERE p.id=e.person_id "
+                    "AND p.organization_id=e.organization_id AND p.profile_status != 'ARCHIVED') "
+                    "AND (e.embedding IS NULL OR e.embedding_model IS DISTINCT FROM :model) "
+                    "RETURNING e.evidence_id"
+                ), {"org": self.organization_id, "model": model_id,
+                    "updates": json.dumps(updates)},
+            )
+            completed += len(list(updated))
             await self.session.commit()
         return completed
 
