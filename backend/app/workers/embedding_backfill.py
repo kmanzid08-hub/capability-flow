@@ -105,8 +105,10 @@ async def run_embedding_backfill(stop: asyncio.Event, settings: Settings) -> Non
         except Exception as exc:
             failures += 1
             logger.warning(
-                "Embedding backfill paused: error_type=%s cooldown_seconds=%s",
-                type(exc).__name__, backfill_delay(
+                "Embedding backfill paused: error_type=%s provider_status=%s cooldown_seconds=%s",
+                type(exc).__name__,
+                getattr(exc, "status_code", getattr(exc, "code", "unknown")),
+                backfill_delay(
                     config.rag_backfill_interval_seconds,
                     failures, config.rag_backfill_max_cooldown_seconds,
                 ),
