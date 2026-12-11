@@ -4,9 +4,12 @@ import uuid
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.core.opportunity_config import OpportunityIntelligenceSettings
+from app.models.capability import PersonSkill
 from app.services.consultant_retrieval import ConsultantEvidenceRetriever
+from app.workers.embedding_backfill import synchronize_evidence_once
 
 
 @pytest.mark.asyncio
@@ -70,7 +73,8 @@ async def test_tenant_isolation_person_level_retrieval_and_vector_similarity(
                             "'test', :model, CAST(:vector AS vector))"
                         ),
                         {
-                            "org": org, "person": person, "eid": uuid.uuid4(),
+                            "org": org, "person": person,
+                            "eid": uuid.UUID(int=(person.int & ~255) + i),
                             "content": "soil testing laboratory" if i == 0 else "unrelated",
                             "model": "test" if i == 0 else None,
                             "vector": vec if i == 0 else None,
@@ -134,5 +138,39 @@ async def test_tenant_isolation_person_level_retrieval_and_vector_similarity(
             assert await ConsultantEvidenceRetriever(
                 session, org_two,
             ).recycle_embeddings("gemini:fair-test") == 0
+
+            # An active profile that has never had an opportunity analysis
+            # must be discovered by independent synchronization.
+            await session.execute(text(
+                "DELETE FROM consultant_evidence_index WHERE organization_id=:org"
+            ), {"org": org_two})
+            session.add(PersonSkill(
+                organization_id=org_two, person_id=different_tenant, name="New skill",
+            ))
+            session.add(PersonSkill(
+                organization_id=org_one, person_id=archived, name="Archived skill",
+            ))
+            await session.commit()
+            monkeypatch.setattr(
+                "app.workers.embedding_backfill.AsyncSessionLocal",
+                async_sessionmaker(engine, expire_on_commit=False),
+            )
+            changed, _ = await synchronize_evidence_once(
+                OpportunityIntelligenceSettings(
+                    rag_shadow_enabled=True, rag_embedding_model="fair-test",
+                )
+            )
+            assert changed >= 1
+            coverage = await ConsultantEvidenceRetriever(session, org_two).coverage(
+                "gemini:fair-test"
+            )
+            assert coverage == {
+                "records": 1, "people": 1, "embedded_records": 0, "embedded_people": 0,
+            }
+            archived_skill_count = await session.scalar(text(
+                "SELECT count(*) FROM consultant_evidence_index WHERE organization_id=:org "
+                "AND person_id=:person AND evidence_type='skill'"
+            ), {"org": org_one, "person": archived})
+            assert archived_skill_count == 0
     finally:
         await engine.dispose()
