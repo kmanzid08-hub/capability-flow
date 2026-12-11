@@ -203,6 +203,7 @@ class MandatoryFindingResponse(BaseModel):
     label: str
     status: MatchStatus
     explanation: str | None = None
+    reason: str | None = None
 
 
 class StaffingVacancyResponse(BaseModel):
