@@ -3,7 +3,9 @@ from types import SimpleNamespace
 from typing import cast
 
 from app.services.consultant_retrieval import (
+    RetrievalHit,
     evidence_records,
+    fuse_rankings,
     labeled_retrieval_metrics,
     query_terms,
     shortlist_metrics,
@@ -102,3 +104,25 @@ def test_independent_labels_exclude_unjudged_people_from_precision_denominator()
         "retrieved": 3, "judged_retrieved": 2, "relevant_retrieved": 1,
         "total_judged": 3, "total_relevant": 2,
     }
+
+
+def test_sparse_coverage_does_not_let_vector_score_dominate_keyword_retrieval() -> None:
+    a, b, c = (uuid.uuid4() for _ in range(3))
+    lexical = [
+        RetrievalHit(a, 0.01, "project", uuid.uuid4(), "Evidence A"),
+        RetrievalHit(b, 0.009, "project", uuid.uuid4(), "Evidence B"),
+    ]
+    semantic = [RetrievalHit(c, 0.99, "skill", uuid.uuid4(), "Evidence C")]
+    sparse = fuse_rankings(lexical, semantic, limit=2, embedded_fraction=0.09)
+    assert [item.person_id for item in sparse] == [a, b]
+    assert fuse_rankings(lexical, [], limit=2, embedded_fraction=0) == lexical
+    assert fuse_rankings([], semantic, limit=2, embedded_fraction=0.09) == semantic
+
+
+def test_rank_fusion_rewards_agreement_and_uses_no_raw_score_addition() -> None:
+    a, b = uuid.uuid4(), uuid.uuid4()
+    first = RetrievalHit(a, 100, "project", uuid.uuid4(), "A")
+    second = RetrievalHit(b, 1, "project", uuid.uuid4(), "B")
+    semantic = [RetrievalHit(b, 0.8, "skill", uuid.uuid4(), "B")]
+    fused = fuse_rankings([first, second], semantic, limit=2, embedded_fraction=1)
+    assert fused[0].person_id == b
