@@ -96,14 +96,17 @@ def has_positive_role_evidence(candidate: CandidateEvaluation) -> bool:
 def evidence_rank_score(candidate: CandidateEvaluation) -> float:
     """Small bounded tie-break for comparable project evidence, not a compliance pass."""
     return candidate.score + min(
-        3.0, getattr(candidate, "comparable_assignment_count", 0) * 0.5,
+        8.0, getattr(candidate, "comparable_assignment_count", 0) * 2.0,
     )
 
 
 def staffing_class(candidate: CandidateEvaluation) -> str:
     if not has_positive_role_evidence(candidate):
         return "unsupported"
-    if candidate.mandatory_failed:
+    if candidate.mandatory_failed or (
+        getattr(candidate, "domain_evidence_required", False)
+        and not getattr(candidate, "domain_evidence_count", 0)
+    ):
         return "partial"
     if candidate.mandatory_unverified:
         return "verification"

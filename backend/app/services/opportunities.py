@@ -51,6 +51,7 @@ from app.services.explicit_staffing import reconcile_explicit_staffing
 from app.services.matching import CandidateEvaluation, MatchingEngine, PersonProfile
 from app.services.opportunity_metadata import suggest_metadata
 from app.services.opportunity_source_storage import OpportunitySourceStorage
+from app.services.requirement_deduplication import reconcile_duplicate_requirements
 from app.services.requirement_extraction import (
     GeminiRequirementExtractor,
     RequirementExtractionError,
@@ -895,10 +896,14 @@ class OpportunityService:
             extracted, preferred_corrected = reconcile_preferred_requirements(
                 extracted, source_text,
             )
+            extracted, duplicates_removed = reconcile_duplicate_requirements(
+                extracted, source_text,
+            )
             source_review = review_source_requirements(extracted, source_text, merged_roles)
             await self._persist_extracted(opportunity, analysis, extracted)
             self._save_diagnostic(analysis, "source", {
                 **source_review.as_json(), "preferred_corrected": preferred_corrected,
+                "duplicate_requirements_removed": duplicates_removed,
             })
 
             unresolved = [
@@ -1354,8 +1359,9 @@ class OpportunityService:
                     explanation=(
                         "No positive role evidence; not eligible for a staffing slot."
                         if staffing_class(evaluation) == "unsupported"
-                        else "Partial candidate; mandatory qualifications are not established."
-                        if evaluation.mandatory_failed
+                        else "Partial candidate; mandatory qualifications or domain evidence "
+                        "are not established."
+                        if staffing_class(evaluation) == "partial"
                         else "Potential candidate; mandatory evidence needs verification."
                         if evaluation.mandatory_unverified
                         else "All recorded mandatory requirements satisfied."

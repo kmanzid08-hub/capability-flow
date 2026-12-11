@@ -35,6 +35,7 @@ _COUNT_RE = re.compile(
 )
 _DOCUMENT_EVIDENCE_RE = re.compile(
     r"\b(?:similar\s+assignment\s+certificates?|certificates?\s+of\s+(?:good\s+)?completion|"
+    r"certificates?\s+of\s+(?:rendered\s+services|services\s+rendered)|"
     r"completion\s+certificates?|reference\s+letters?|client\s+references?|"
     r"proof\s+of\s+(?:similar\s+)?assignments?|documentary\s+evidence|supporting\s+documents?)\b",
     re.IGNORECASE,
@@ -132,6 +133,13 @@ def normalize_requirement_type(requirement: Any) -> RequirementType:
 
     label = str(getattr(requirement, "label", "") or "").strip()
     original_name = _type_name(requirement)
+    # Documentary support mentioned inside a duration clause is not a
+    # replacement for the actual experience criterion.
+    if original_name in {"experience", "project_experience"} and (
+        getattr(requirement, "minimum_years", None) is not None
+        or re.search(r"\byears?\b", label, re.I)
+    ):
+        return RequirementType(original_name)
     if _DOCUMENT_EVIDENCE_RE.search(label):
         return RequirementType.DOCUMENT
     try:

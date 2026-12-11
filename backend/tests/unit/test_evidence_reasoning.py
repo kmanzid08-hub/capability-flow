@@ -10,6 +10,7 @@ from app.services.evidence_reasoning import (
 )
 from app.services.matching import MatchingEngine, PersonProfile
 from app.services.matching_semantics import semantic_strength
+from app.services.team_optimizer import staffing_class
 
 
 def req(kind: RequirementType, label: str, **overrides: object) -> SimpleNamespace:
@@ -180,3 +181,31 @@ def test_cv_and_duplicate_certificate_cannot_satisfy_two_certificates() -> None:
     )
     assert result.status == MatchStatus.UNVERIFIED
     assert "Only 1 of 2" in result.explanation
+
+
+def test_education_only_is_not_credible_for_role_with_mandatory_domain() -> None:
+    person = profile()
+    person.education = [SimpleNamespace(
+        id=uuid.uuid4(), degree_level=SimpleNamespace(value="master"),
+        degree_name="Master in Economics", field_of_study="Economics",
+        institution="University",
+    )]
+    requirements = [
+        req(RequirementType.EDUCATION, "Economics", minimum_degree_level="master"),
+        req(RequirementType.EXPERIENCE, "Export logistics", minimum_years=7),
+    ]
+    result = engine().evaluate(person, requirements, "Lead consultant")
+    assert result.domain_evidence_required
+    assert result.domain_evidence_count == 0
+    assert result.supporting_requirement_count == 1
+    assert staffing_class(result) == "partial"
+
+
+def test_comparable_project_title_supports_review_not_verified_skill() -> None:
+    result = engine().evaluate_requirement(
+        profile(projects=[project("Export logistics feasibility study", "")]),
+        req(RequirementType.SKILL, "Export logistics"),
+    )
+    assert result.status == MatchStatus.UNVERIFIED
+    assert result.relevant_unverified_evidence
+    assert result.evidence[0].label == "Export logistics feasibility study"

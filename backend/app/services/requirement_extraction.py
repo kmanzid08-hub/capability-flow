@@ -71,6 +71,9 @@ preferred wording. Normalize common skill, certification and degree names while 
 a human-readable label.
 
 Team-level constraint rules:
+- Do not duplicate one qualification when a role title is repeated or paraphrased.
+- Keep alternative degrees/fields as one requirement; preserve separately scored criteria.
+- Extract certificate counts once and keep the distinct underlying experience requirement.
 - Put an item in team_requirements only when the source explicitly requires something
   about the composition of the team as a whole, multiple team members, or a collective
   minimum (for example: at least two experts with a credential, combined coverage of

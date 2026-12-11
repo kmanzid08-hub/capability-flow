@@ -291,6 +291,7 @@ export type OpportunityAnalysis = {
       mandatory_review: number;
       merged_roles: number;
       preferred_corrected?: number;
+      duplicate_requirements_removed?: number;
       findings: string[];
     };
     readiness?: {
