@@ -44,6 +44,7 @@ from app.schemas.opportunity import (
 )
 from app.services.ai_jobs import AIJobQueueFull, AIJobService
 from app.services.consultant_retrieval import ConsultantEvidenceRetriever
+from app.services.matching import requires_domain_evidence
 from app.services.opportunities import OpportunityService
 
 router = APIRouter(prefix="/opportunities", tags=["opportunities"])
@@ -522,6 +523,8 @@ def _staffing_details(
     by_id = {match.requirement_id: match for match in matches}
     findings: list[MandatoryFindingResponse] = []
     supported = False
+    domain_required = any(requires_domain_evidence(req) for req in requirements)
+    domain_supported = False
     for requirement in requirements:
         result = by_id.get(requirement.id)
         if requirement.importance == RequirementImportance.INFORMATIONAL:
@@ -531,6 +534,8 @@ def _staffing_details(
             or any(item.get("supports_requirement") is True for item in result.evidence_json)
         ):
             supported = True
+            if requires_domain_evidence(requirement):
+                domain_supported = True
         if requirement.importance != RequirementImportance.MANDATORY:
             continue
         if result is None or result.status != MatchStatus.MATCHED:
@@ -542,7 +547,9 @@ def _staffing_details(
             ))
     if not supported:
         return "unsupported", findings
-    if any(item.status in {MatchStatus.MISSING, MatchStatus.PARTIAL} for item in findings):
+    if (domain_required and not domain_supported) or any(
+        item.status in {MatchStatus.MISSING, MatchStatus.PARTIAL} for item in findings
+    ):
         return "partial", findings
     return ("verification" if findings else "qualified"), findings
 
