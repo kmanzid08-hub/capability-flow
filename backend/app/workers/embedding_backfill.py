@@ -166,8 +166,11 @@ async def backfill_once(
 async def run_embedding_backfill(stop: asyncio.Event, settings: Settings) -> None:
     config = get_opportunity_intelligence_settings()
     key = config.rag_embedding_api_key
-    if not key and config.rag_embedding_provider == "gemini":
-        key = settings.gemini_api_key
+    if not key:
+        key = (
+            settings.gemini_api_key if config.rag_embedding_provider == "gemini"
+            else settings.openai_api_key
+        )
     if not config.independent_backfill_enabled or not key:
         logger.info("Independent embedding backfill disabled or missing credentials")
         return
