@@ -952,7 +952,7 @@ class OpportunityService:
             if not workflow_locked:
                 opportunity.status = (
                     OpportunityStatus.NEEDS_REVIEW
-                    if partial_review or analysis.readiness_score != 100.0
+                    if partial_review
                     else OpportunityStatus.READY
                 )
             await self.session.commit()
