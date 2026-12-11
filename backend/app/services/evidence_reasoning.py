@@ -1,0 +1,155 @@
+"""Source-preserving component and positive evidence helpers.
+
+A mention is a retrieval hint, not proof. Only explicit personal duties/skills
+can support a positive skill finding; project context can support review.
+Mixed alternatives and ambiguous duration scopes remain reviewable.
+"""
+from __future__ import annotations
+
+import re
+from functools import lru_cache
+
+from app.services.matching_semantics import normalize_text, semantic_strength
+
+# Narrow acronym expansions, not domain-wide equivalences.
+_ACRONYMS = {
+    "npv": "net present value",
+    "irr": "internal rate of return",
+    "capex": "capital expenditure",
+    "opex": "operating expenditure",
+    "eia": "environmental impact assessment",
+    "vfm": "value for money",
+}
+_NEGATIVE = re.compile(
+    r"\b(?:no|not|never|without|lack(?:s|ed|ing)?|unfamiliar with|"
+    r"did not|has not|not responsible for)\b",
+    re.I,
+)
+_UNCERTAIN = re.compile(
+    r"\b(?:would|will|proposed|planned|intended|to be conducted|"
+    r"training in|exposure to|familiar with|assisted with)\b",
+    re.I,
+)
+_ACTION = re.compile(
+    r"\b(?:performed|conducted|prepared|developed|built|calculated|"
+    r"analysed|analyzed|led|managed|implemented|designed|evaluated|"
+    r"assessed|delivered|provided|mapped|reviewed|undertook|"
+    r"performed|carried out|responsible for)\b",
+    re.I,
+)
+_CLAUSE = re.compile(r"[\n;•]+|(?<=[.!?])\s+")
+_SHARED = re.compile(
+    r"^([\w -]{2,50})\s+(?:and|/)\s+([\w -]{2,50})\s+"
+    r"(analysis|analyses|modelling|modeling|calculations|forecasting)$",
+    re.I,
+)
+
+
+@lru_cache(maxsize=2048)
+def canonical_phrase(value: str) -> str:
+    value = normalize_text(value)
+    value = re.sub(r"\boperational expenditure\b", "operating expenditure", value)
+    value = re.sub(r"\bmodelling\b", "modeling", value)
+    value = re.sub(r"\banalyses\b", "analysis", value)
+    return re.sub(
+        r"\b(?:npv|irr|capex|opex|eia|vfm)\b",
+        lambda match: _ACRONYMS[match.group(0)], value,
+    )
+
+
+def component_groups(label: str, targets: list[str], operator: str) -> list[list[str]]:
+    """Return AND groups of OR alternatives only for uncomplicated lists.
+
+    Model-provided values are not allowed to replace explicit skill lists.
+    Unrecognised syntax is retained as a full phrase, not silently weakened.
+    Slash pairs such as CAPEX/OPEX require both when the common activity is
+    explicit; other ambiguous slash constructs remain a single phrase.
+    """
+    clean = re.sub(
+        r"\((?:NPV|IRR|CAPEX|OPEX|EIA|VFM)\)", "", label, flags=re.I,
+    )
+    clean = re.sub(
+        r"^(?:sound practical understanding of|demonstrated expertise in|"
+        r"knowledge of|skills? (?:in|such as)|proficiency in)\s+", "", clean, flags=re.I,
+    ).strip(" .;")
+    if "," not in clean or "(" in clean or ")" in clean:
+        if len(targets) > 1 and operator == "all_of":
+            return [[item] for item in targets]
+        return [targets or [clean]]
+    # A comma list is only safe to decompose when no nested list/conditions occur.
+    if re.search(r"\b(?:unless|except|including|such as|at least|either)\b", clean, re.I):
+        return [[item] for item in targets] if operator == "all_of" else [targets or [clean]]
+    parts = [re.sub(r"^(?:and|or)\s+", "", part.strip(), flags=re.I)
+             for part in clean.split(",") if part.strip()]
+    if len(parts) > 15 or any(len(part.split()) > 12 for part in parts):
+        return [[item] for item in targets] if operator == "all_of" else [targets or [clean]]
+    if operator == "one_of" and re.search(r",\s*or\s+", clean, re.I):
+        return [parts]
+    groups: list[list[str]] = []
+    for part in parts:
+        shared = _SHARED.fullmatch(part.replace("/", " / "))
+        if shared:
+            left, right, activity = shared.groups()
+            groups.extend([[f"{left.strip()} {activity}"], [f"{right.strip()} {activity}"]])
+        elif re.search(r"\s+or\s+", part, re.I):
+            groups.append(re.split(r"\s+or\s+", part, flags=re.I))
+        else:
+            groups.append([part])
+    return groups or [targets or [clean]]
+
+
+def positive_clause(
+    text: str | None, target: str, *, require_action: bool = False,
+) -> tuple[float, str | None]:
+    """Best supporting clause. Exclude explicit negative/future/hypothetical claims."""
+    if not text or not target:
+        return 0.0, None
+    best: tuple[float, str | None] = (0.0, None)
+    for raw in _CLAUSE.split(text):
+        clause = raw.strip()
+        if not clause or _NEGATIVE.search(clause) or _UNCERTAIN.search(clause):
+            continue
+        if require_action and not _ACTION.search(clause):
+            continue
+        score = semantic_strength(canonical_phrase(clause), canonical_phrase(target))
+        if score > best[0]:
+            best = score, clause[:350]
+    return best
+
+
+def scoped_experience_targets(
+    label: str, source_excerpt: str | None,
+) -> tuple[str, str] | None:
+    """Detect a separately stated experience clause after a duration clause.
+
+    E.g. '7 years in X, and experience of Y' does not require seven years of Y.
+    Only use the distinction if both areas are present in the extracted label.
+    """
+    if not source_excerpt:
+        return None
+    match = re.search(
+        r"\byears?\s+(?:working\s+)?(?:of\s+)?experience\s+"
+        r"(?:in\s+)?(?:the field of\s+)?(.+?)"
+        r",?\s+and\s+(?:an?\s+)?experience\s+(?:of|in)\s+([^;.\n]+)",
+        " ".join(source_excerpt.split()), re.I,
+    )
+    if not match:
+        return None
+    primary, additional = match.groups()
+    additional = re.split(r",\s*(?:demonstrated|supported|evidenced|proven)\s+by",
+                          additional, maxsplit=1, flags=re.I)[0]
+    primary = primary.strip(" ,")
+    additional = additional.strip(" ,")
+    label_norm = canonical_phrase(label)
+    if not primary or not additional:
+        return None
+    # Both concepts must actually appear in the requirement, not merely in a
+    # neighbouring sentence accidentally included in an excerpt.
+    primary_terms = set(canonical_phrase(primary).split()) - {"and", "or", "in", "of"}
+    extra_terms = set(canonical_phrase(additional).split()) - {"and", "or", "in", "of"}
+    words = set(label_norm.split())
+    if len(primary_terms & words) < max(2, len(primary_terms) // 2):
+        return None
+    if len(extra_terms & words) < max(2, len(extra_terms) // 2):
+        return None
+    return primary, additional
