@@ -673,9 +673,10 @@ class MatchingEngine:
             kind = getattr(document, "document_type", None)
             kind = getattr(kind, "value", kind)
             # A CV, degree or unrelated PDF cannot count as a service certificate.
-            if certificate_required and kind is not None and kind not in {
-                "good_completion_certificate", "reference_letter", "certificate",
-            }:
+            allowed_kinds = {"good_completion_certificate", "certificate"}
+            if re.search(r"\breferences?|reference letters?\b", req.label, re.I):
+                allowed_kinds.add("reference_letter")
+            if certificate_required and kind is not None and kind not in allowed_kinds:
                 return 0.0
             title_text = " ".join(
                 filter(None, (document.title, document.original_filename))
@@ -689,7 +690,7 @@ class MatchingEngine:
                 return 1.0
             texts = (document.title, document.description, document.original_filename)
             return max(
-                (best_strength(texts, target) for target in targets),
+                (record_strength(texts, target) for target in targets),
                 default=0.0,
             )
 
@@ -830,7 +831,7 @@ class MatchingEngine:
             minimum = req.minimum_years or 0.0
             if evidence_records and (not minimum or years >= minimum):
                 return RequirementEvaluation(
-                    MatchStatus.MATCHED,
+                    MatchStatus.UNVERIFIED if req.evidence_required else MatchStatus.MATCHED,
                     1.0,
                     [
                         Evidence(record.source, record.label, record.detail)
