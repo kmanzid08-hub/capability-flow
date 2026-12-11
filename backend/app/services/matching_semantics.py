@@ -272,7 +272,9 @@ def best_strength(texts: Iterable[str | None], target: str) -> float:
 
 def has_leadership_signal(texts: Iterable[str | None]) -> bool:
     normalized = " ".join(normalize_text(text) for text in texts if text)
-    return any(term in normalized for term in _LEADERSHIP_TERMS)
+    return any(term in normalized for term in _LEADERSHIP_TERMS) or bool(
+        re.search(r"\b(?:lead|chief|head of)\s+[a-z]", normalized)
+    )
 
 
 def requirement_needs_leadership(label: str | None) -> bool:
