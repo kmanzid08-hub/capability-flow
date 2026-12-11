@@ -50,6 +50,8 @@ def canonical_phrase(value: str) -> str:
     value = normalize_text(value)
     value = re.sub(r"\boperational expenditure\b", "operating expenditure", value)
     value = re.sub(r"\bmodelling\b", "modeling", value)
+    value = re.sub(r"\bprogram(?:me)?s?\b", "program", value)
+    value = re.sub(r"\bstrategic planning\b", "strategic plan", value)
     value = re.sub(r"\banalyses\b", "analysis", value)
     return re.sub(
         r"\b(?:npv|irr|capex|opex|eia|vfm)\b",
@@ -153,3 +155,37 @@ def scoped_experience_targets(
     if len(extra_terms & words) < max(2, len(extra_terms) // 2):
         return None
     return primary, additional
+
+
+def record_strength(texts: tuple[str | None, ...], target: str) -> float:
+    """Score evidence within one assignment, without joining unrelated CVs.
+
+    A split-field match (title/sector/duties) is a review signal only.
+    """
+    alternatives = [target]
+    scoped = re.fullmatch(
+        r"(.+?)\s+(development|management)\s+and/or\s+(development|management)",
+        target, re.I,
+    )
+    if scoped:
+        prefix, left, right = scoped.groups()
+        alternatives = [f"{prefix} {left}", f"{prefix} {right}"]
+    scores = []
+    for alternative in alternatives:
+        # Generic action words describe an activity, not its domain.
+        alternative = re.sub(
+            r"^(?:rendering|providing|carrying out|undertaking)\s+", "", alternative,
+            flags=re.I,
+        )
+        alternative = re.sub(r"\s+services$", "", alternative, flags=re.I)
+        direct = max((positive_clause(value, alternative)[0] for value in texts), default=0.0)
+        # Do not concatenate negative or hypothetical claims into positive evidence.
+        safe = [
+            clause.strip()
+            for value in texts if value
+            for clause in _CLAUSE.split(value)
+            if clause.strip() and not _NEGATIVE.search(clause) and not _UNCERTAIN.search(clause)
+        ]
+        joined = semantic_strength(canonical_phrase(" ".join(safe)), canonical_phrase(alternative))
+        scores.append(max(direct, min(0.84, joined)))
+    return max(scores, default=0.0)
