@@ -1359,8 +1359,9 @@ class OpportunityService:
                     explanation=(
                         "No positive role evidence; not eligible for a staffing slot."
                         if staffing_class(evaluation) == "unsupported"
-                        else "Partial candidate; mandatory qualifications are not established."
-                        if evaluation.mandatory_failed
+                        else "Partial candidate; mandatory qualifications or domain evidence "
+                        "are not established."
+                        if staffing_class(evaluation) == "partial"
                         else "Potential candidate; mandatory evidence needs verification."
                         if evaluation.mandatory_unverified
                         else "All recorded mandatory requirements satisfied."
