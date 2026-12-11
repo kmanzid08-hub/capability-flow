@@ -55,6 +55,7 @@ from app.services.requirement_extraction import (
     GeminiRequirementExtractor,
     RequirementExtractionError,
 )
+from app.services.requirement_deduplication import reconcile_duplicate_requirements
 from app.services.requirement_normalization import (
     normalize_requirement_fields,
     normalize_requirement_minimum_count,
@@ -895,10 +896,14 @@ class OpportunityService:
             extracted, preferred_corrected = reconcile_preferred_requirements(
                 extracted, source_text,
             )
+            extracted, duplicates_removed = reconcile_duplicate_requirements(
+                extracted, source_text,
+            )
             source_review = review_source_requirements(extracted, source_text, merged_roles)
             await self._persist_extracted(opportunity, analysis, extracted)
             self._save_diagnostic(analysis, "source", {
                 **source_review.as_json(), "preferred_corrected": preferred_corrected,
+                "duplicate_requirements_removed": duplicates_removed,
             })
 
             unresolved = [
@@ -947,7 +952,7 @@ class OpportunityService:
             if not workflow_locked:
                 opportunity.status = (
                     OpportunityStatus.NEEDS_REVIEW
-                    if partial_review
+                    if partial_review or analysis.readiness_score != 100.0
                     else OpportunityStatus.READY
                 )
             await self.session.commit()
