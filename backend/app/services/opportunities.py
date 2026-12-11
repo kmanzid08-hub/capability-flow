@@ -1247,19 +1247,24 @@ class OpportunityService:
                                     "RAG query embedding unavailable; continuing lexically",
                                     exc_info=True,
                                 )
-                        lexical_hits = await retriever.retrieve(
-                            query, limit=self.settings.rag_shadow_limit,
+                        coverage = rag_report.get("coverage")
+                        fraction = (
+                            int(coverage.get("embedded_records", 0))
+                            / max(1, int(coverage.get("records", 0)))
+                            if isinstance(coverage, dict) else 0.0
                         )
-                        hits = await retriever.retrieve(
-                            query,
-                            limit=self.settings.rag_shadow_limit,
-                            query_embedding=embedding,
-                            embedding_model=(
-                                f"{self.settings.rag_embedding_provider}:"
-                                f"{self.settings.rag_embedding_model}"
-                                if embedding is not None
-                                else None
+                        lexical_hits, hits, semantic_hits = await asyncio.wait_for(
+                            retriever.retrieve_comparison(
+                                query,
+                                limit=self.settings.rag_shadow_limit,
+                                query_embedding=embedding,
+                                embedding_model=(
+                                    f"{self.settings.rag_embedding_provider}:"
+                                    f"{self.settings.rag_embedding_model}"
+                                ),
+                                embedded_fraction=fraction,
                             ),
+                            timeout=25,
                         )
                         baseline = [evaluation.person.id for evaluation in evaluations[:25]]
                         found, total = summarize_shadow_recall(
@@ -1273,7 +1278,7 @@ class OpportunityService:
                             coverage.get("embedded_records", 0)
                             if isinstance(coverage, dict) else 0
                         )
-                        semantic_used = embedding is not None and bool(vector_count)
+                        semantic_used = bool(semantic_hits) and bool(vector_count)
                         if semantic_used:
                             rag_report["status"] = "hybrid"
                         eligible_ids = {
@@ -1287,12 +1292,18 @@ class OpportunityService:
                             "retained": found,
                             "lexical_retained": lexical_found,
                             "retrieved": len(hits),
+                            "fusion": "coverage_weighted_rrf",
+                            "embedding_fraction": round(fraction, 4),
+                            "semantic_only_retained": summarize_shadow_recall(
+                                baseline, {hit.person_id for hit in semantic_hits}
+                            )[0],
                             "role_id": str(role.id),
                             # Tenant-scoped IDs enable an independent reviewer to
                             # benchmark retrieval without copying CV text.
                             "benchmark": {
                                 "lexical": [str(hit.person_id) for hit in lexical_hits[:50]],
                                 "hybrid": [str(hit.person_id) for hit in hits[:50]],
+                                "semantic": [str(hit.person_id) for hit in semantic_hits[:50]],
                             },
                             "shortlists": shortlist_metrics(
                                 baseline,
