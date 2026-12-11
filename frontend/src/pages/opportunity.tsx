@@ -711,6 +711,20 @@ export function OpportunityPage() {
                       </details>
                     );
                   })()}
+                  {analysis.analysis_diagnostics?.performance && (() => {
+                    const timing = analysis.analysis_diagnostics.performance;
+                    return (
+                      <details className="mt-4 rounded-xl border border-slate-200 p-4 text-sm">
+                        <summary className="cursor-pointer font-medium">Analysis timing · {timing.elapsed_seconds.toFixed(1)}s</summary>
+                        <p className="mt-2 text-xs text-slate-500">Index refresh: {timing.index_seconds.toFixed(1)}s. Timings exclude extraction and final team optimisation.</p>
+                        {timing.roles.map((item, i) => (
+                          <p key={i} className="mt-2 text-xs text-slate-600">
+                            {item.role}: evaluation {item.evaluation_seconds.toFixed(1)}s · retrieval {item.retrieval_seconds.toFixed(1)}s · database {item.persistence_seconds.toFixed(1)}s
+                          </p>
+                        ))}
+                      </details>
+                    );
+                  })()}
                   {analysis.analysis_diagnostics?.retrieval && (() => {
                     const retrieval = analysis.analysis_diagnostics.retrieval;
                     const live = retrievalCoverageQuery.data;
@@ -771,6 +785,11 @@ export function OpportunityPage() {
                                 {role.mode} · {role.retained ?? "—"}/{role.baseline_top ?? "—"} baseline top candidates retained
                                 {role.lexical_retained != null && ` · Lexical-only: ${role.lexical_retained}`}
                               </p>
+                              {role.fusion && (
+                                <p className="mt-1 text-xs text-slate-500">
+                                  Coverage-weighted fusion · semantic-only retained {role.semantic_only_retained ?? "—"}/{role.baseline_top ?? "—"} · {(100 * (role.embedding_fraction ?? 0)).toFixed(1)}% evidence embedded
+                                </p>
+                              )}
                               {!!role.shortlists?.length && (
                                 <div className="mt-1 text-xs text-slate-500">
                                   {role.shortlists.map(row => (
@@ -940,6 +959,10 @@ export function OpportunityPage() {
             }
             analysisStatus={analysis?.status}
             rolesCount={roles.length}
+            onReviewRole={(roleId) => {
+              setSelectedRoleId(roleId);
+              setTab("roles");
+            }}
           />
         )}
 
