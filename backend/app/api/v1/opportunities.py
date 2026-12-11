@@ -18,6 +18,7 @@ from app.models.opportunity_enums import (
     MatchStatus,
     OpportunitySourceType,
     RequirementImportance,
+    RequirementType,
 )
 from app.models.person import Person
 from app.schemas.opportunity import (
@@ -491,6 +492,29 @@ async def roles(
 
 
 
+def _finding_reason(
+    requirement: OpportunityRequirement, result: RequirementMatch | None,
+) -> str:
+    if result is None:
+        return "Not assessed"
+    explanation = (result.explanation or "").lower()
+    if result.status == MatchStatus.UNVERIFIED:
+        if requirement.requirement_type == RequirementType.DOCUMENT or (
+            "document" in explanation and ("link" in explanation or "verify" in explanation)
+        ):
+            return "Documentary evidence needed"
+        if not result.evidence_json:
+            return "Qualification not established"
+        if "date" in explanation or "duration" in explanation or "years" in explanation:
+            return "Duration or scope needs verification"
+        return "Relevant evidence needs review"
+    if result.status == MatchStatus.PARTIAL and (
+        "years" in explanation or "duration" in explanation
+    ):
+        return "Recorded duration below threshold"
+    return "Recorded qualification gap"
+
+
 def _staffing_details(
     requirements: list[OpportunityRequirement],
     matches: list[RequirementMatch],
@@ -514,6 +538,7 @@ def _staffing_details(
                 label=requirement.label,
                 status=result.status if result else MatchStatus.UNVERIFIED,
                 explanation=result.explanation if result else "No assessment recorded.",
+                reason=_finding_reason(requirement, result),
             ))
     if not supported:
         return "unsupported", findings
