@@ -76,6 +76,7 @@ from app.services.team_optimizer import (
     TeamOption,
     credible_role_sets,
     distinct_assignments,
+    evidence_rank_score,
     staffing_class,
 )
 
@@ -104,7 +105,7 @@ def _candidate_rank_key(
         not item.mandatory_failed,
         not item.mandatory_unverified,
         # Small tie-break credit for actual comparable project assignments.
-        float(item.score) + min(3.0, getattr(item, "comparable_assignment_count", 0) * 0.5),
+        evidence_rank_score(item),
         float(item.score),
         float(item.role_relevance_score),
     )
@@ -1493,6 +1494,7 @@ class OpportunityService:
                 len(item[0].assignments),
                 -len(item[1].confirmed_gap_labels),
                 -len(item[3]) - len(item[1].unverified_labels),
+                sum(evidence_rank_score(a.candidate) for a in item[0].assignments),
                 item[0].score,
             ),
             reverse=True,
