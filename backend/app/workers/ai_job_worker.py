@@ -16,7 +16,7 @@ from app.services.ai_jobs import AIJobQueueService
 from app.services.analysis_control import register_analysis_task, unregister_analysis_task
 from app.services.opportunities import OpportunityService
 from app.services.profile_ai import ProfileAIService
-from app.workers.embedding_backfill import run_embedding_backfill
+from app.workers.embedding_backfill import run_embedding_backfill, run_evidence_sync
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +47,12 @@ class AIJobWorker:
                 name=f"ai-job-worker-{slot}",
             )
             self._slots.append(task)
-        if get_opportunity_intelligence_settings().independent_backfill_enabled:
+        opportunity_config = get_opportunity_intelligence_settings()
+        if opportunity_config.rag_shadow_enabled:
+            self._slots.append(asyncio.create_task(
+                run_evidence_sync(self._stop), name="consultant-evidence-sync",
+            ))
+        if opportunity_config.independent_backfill_enabled:
             self._slots.append(asyncio.create_task(
                 run_embedding_backfill(self._stop, self.settings),
                 name="consultant-embedding-backfill",
