@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 
-from app.services.matching_semantics import normalize_text, semantic_strength
+from app.services.matching_semantics import meaningful_tokens, normalize_text, semantic_strength
 
 # Narrow acronym expansions, not domain-wide equivalences.
 _ACRONYMS = {
@@ -52,14 +52,19 @@ def canonical_phrase(value: str) -> str:
     value = re.sub(r"\bmodelling\b", "modeling", value)
     value = re.sub(r"\bprogram(?:me)?s?\b", "program", value)
     value = re.sub(r"\bstrategic planning\b", "strategic plan", value)
-    value = re.sub(r"\banalyses\b", "analysis", value)
+    value = re.sub(r"\b(?:analyses|analysed|analyzed|analyzing|analysing)\b", "analysis", value)
+    value = re.sub(r"\b(?:calculate[d]?|calculating|calculations?)\b", "calculation", value)
+    value = re.sub(r"\b(?:modeled|modelled|modelling)\b", "modeling", value)
+    value = re.sub(r"\b(?:budgets|budgeted)\b", "budgeting", value)
     return re.sub(
         r"\b(?:npv|irr|capex|opex|eia|vfm)\b",
         lambda match: _ACRONYMS[match.group(0)], value,
     )
 
 
-def component_groups(label: str, targets: list[str], operator: str) -> list[list[str]]:
+def component_groups(
+    label: str, targets: list[str], operator: str, source_excerpt: str | None = None,
+) -> list[list[str]]:
     """Return AND groups of OR alternatives only for uncomplicated lists.
 
     Model-provided values are not allowed to replace explicit skill lists.
@@ -77,6 +82,21 @@ def component_groups(label: str, targets: list[str], operator: str) -> list[list
     if "," not in clean or "(" in clean or ")" in clean:
         if len(targets) > 1 and operator == "all_of":
             return [[item] for item in targets]
+        # Preserve an explicit conjunction even if the AI shortened its target.
+        if (
+            "," not in clean and "(" not in clean
+            and " or " not in clean.lower() and "/" not in clean
+            and not re.search(r"\b(?:monitoring and evaluation|research and development)\b",
+                              clean, re.I)
+            and re.search(r"\s+and\s+", clean, re.I)
+        ):
+            shared = _SHARED.fullmatch(clean)
+            if shared:
+                left, right, activity = shared.groups()
+                return [[f"{left} {activity}"], [f"{right} {activity}"]]
+            parts = re.split(r"\s+and\s+", clean, flags=re.I)
+            if 2 <= len(parts) <= 5 and all(0 < len(part.split()) <= 10 for part in parts):
+                return [[part] for part in parts]
         return [targets or [clean]]
     # A comma list is only safe to decompose when no nested list/conditions occur.
     if re.search(r"\b(?:unless|except|including|such as|at least|either)\b", clean, re.I):
@@ -92,7 +112,17 @@ def component_groups(label: str, targets: list[str], operator: str) -> list[list
         shared = _SHARED.fullmatch(part.replace("/", " / "))
         if shared:
             left, right, activity = shared.groups()
-            groups.extend([[f"{left.strip()} {activity}"], [f"{right.strip()} {activity}"]])
+            left, right = left.strip(), right.strip()
+            wording = canonical_phrase(source_excerpt or "")
+            # Slash may summarize an explicit alternative in the source. Do not
+            # infer alternatives solely from the model's slash punctuation.
+            alternative = (
+                canonical_phrase(left) + " or " + canonical_phrase(right)
+            )
+            if "/" in part and alternative in wording:
+                groups.append([f"{left} {activity}", f"{right} {activity}"])
+            else:
+                groups.extend([[f"{left} {activity}"], [f"{right} {activity}"]])
         elif re.search(r"\s+or\s+", part, re.I):
             groups.append(re.split(r"\s+or\s+", part, flags=re.I))
         else:
@@ -100,6 +130,7 @@ def component_groups(label: str, targets: list[str], operator: str) -> list[list
     return groups or [targets or [clean]]
 
 
+@lru_cache(maxsize=8192)
 def positive_clause(
     text: str | None, target: str, *, require_action: bool = False,
 ) -> tuple[float, str | None]:
@@ -113,7 +144,14 @@ def positive_clause(
             continue
         if require_action and not _ACTION.search(clause):
             continue
-        score = semantic_strength(canonical_phrase(clause), canonical_phrase(target))
+        haystack = canonical_phrase(clause)
+        needle = canonical_phrase(target)
+        score = semantic_strength(haystack, needle)
+        # Approximate overlap alone is review evidence. Full positive strength
+        # requires all requested terms or an explicit recognized equivalent.
+        if score >= 0.88 and score < 0.92:
+            if not meaningful_tokens(needle) <= meaningful_tokens(haystack):
+                score = 0.84
         if score > best[0]:
             best = score, clause[:350]
     return best
@@ -179,6 +217,9 @@ def record_strength(texts: tuple[str | None, ...], target: str) -> float:
         )
         alternative = re.sub(r"\s+services$", "", alternative, flags=re.I)
         direct = max((positive_clause(value, alternative)[0] for value in texts), default=0.0)
+        if direct >= 0.88:
+            scores.append(direct)
+            continue
         # Do not concatenate negative or hypothetical claims into positive evidence.
         safe = [
             clause.strip()
