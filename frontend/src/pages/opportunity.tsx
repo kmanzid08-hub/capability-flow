@@ -337,9 +337,11 @@ export function OpportunityPage() {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <StatusBadge
-                  value={
-                    opportunity.status
-                  }
+                  value={opportunity.status === "ready" && analysis?.readiness_score !== 100
+                    ? "needs_review" : opportunity.status}
+                  label={opportunity.status === "ready" && analysis?.readiness_score !== 100
+                    ? "Staffing needs review" : opportunity.status === "ready"
+                    ? "Verified staffing" : undefined}
                 />
 
                 {analysis && (
@@ -381,7 +383,7 @@ export function OpportunityPage() {
             <div className="grid shrink-0 grid-cols-2 gap-3 lg:w-[320px]">
               <div className="rounded-2xl bg-white/10 p-4">
                 <p className="text-xs uppercase tracking-wider text-white/40">
-                  Readiness
+                  Verified compliance
                 </p>
                 <p className="mt-2 font-serif text-3xl">
                   {percent(
@@ -702,6 +704,7 @@ export function OpportunityPage() {
                           a located quote does not prove full semantic correctness.
                           {review.merged_roles > 0 && ` ${review.merged_roles} source-supported duplicate roles merged.`}
                           {!!review.preferred_corrected && ` ${review.preferred_corrected} explicit preferences corrected.`}
+                          {!!review.duplicate_requirements_removed && ` ${review.duplicate_requirements_removed} duplicate requirements removed without double-scoring.`}
                         </p>
                         {review.findings.length > 0 && (
                           <ul className="mt-3 list-disc space-y-1 pl-4 text-slate-600">
@@ -743,8 +746,14 @@ export function OpportunityPage() {
                               {live.coverage.embedded_records}/{live.coverage.records} records ·{" "}
                               {live.coverage.embedded_people}/{live.coverage.people} indexed profiles
                             </p>
+                            <div className="mt-2 h-2 overflow-hidden rounded-full bg-slate-200" aria-label="Embedding coverage">
+                              <div className="h-full rounded-full bg-slate-700" style={{ width: `${100 * live.coverage.embedded_records / Math.max(1, live.coverage.records)}%` }} />
+                            </div>
                             <p className="mt-1 text-xs text-slate-500">
-                              {live.independent_backfill ? "Independent backfill enabled; pauses during foreground work and provider cooldowns." : "Independent backfill disabled."}
+                              {Math.max(0, live.coverage.records - live.coverage.embedded_records)} evidence records remaining.
+                            </p>
+                            <p className="mt-1 text-xs text-slate-500">
+                              {live.independent_backfill ? "Independent backfill enabled. New evidence and exact-vector reuse continue during provider cooldowns." : "Independent provider backfill disabled."}
                             </p>
                           </div>
                         )}
