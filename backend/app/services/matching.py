@@ -93,6 +93,8 @@ class CandidateEvaluation:
     role_relevance_score: float = 0.0
     comparable_assignment_count: int = 0
     supporting_requirement_count: int | None = None
+    domain_evidence_required: bool = False
+    domain_evidence_count: int | None = None
 
 
 @dataclass
@@ -104,6 +106,28 @@ class PersonProfile:
     employment: list[EmploymentExperience]
     projects: list[ProjectExperience]
     documents: list[PersonDocument]
+
+
+_DOMAIN_TYPES = {
+    RequirementType.SKILL, RequirementType.EXPERIENCE, RequirementType.PROJECT_EXPERIENCE,
+    RequirementType.SECTOR, RequirementType.CLIENT_EXPERIENCE,
+}
+_GENERIC_DOMAIN = {
+    "team", "leader", "lead", "consultant", "manager", "management",
+    "professional", "general", "work", "working", "project", "projects", "experience",
+    "years", "year", "minimum", "required", "relevant", "senior", "expert", "specialist",
+}
+
+
+def requires_domain_evidence(requirement: RequirementLike) -> bool:
+    if (
+        requirement.importance != RequirementImportance.MANDATORY
+        or requirement.requirement_type not in _DOMAIN_TYPES
+    ):
+        return False
+    targets = [requirement.normalized_value or "", *(requirement.values_json or [])]
+    words = set(re.findall(r"\b[a-z]{3,}\b", normalize(" ".join(targets))))
+    return bool(words - _GENERIC_DOMAIN)
 
 
 def normalize(value: str | None) -> str:
@@ -285,9 +309,11 @@ class MatchingEngine:
         # Tie-breaking credit comes from actual comparable assignment evidence,
         # not the consultant's title, client prestige, or the number of CV entries.
         comparable = {
-            (item.label, item.detail)
+            normalize(item.label)
             for req in requirements
             if req.importance != RequirementImportance.INFORMATIONAL
+            and req.requirement_type in _DOMAIN_TYPES
+            and (req.normalized_value or req.values_json)
             for item in results[req.id].evidence
             if item.source == "project"
             and (
@@ -305,6 +331,16 @@ class MatchingEngine:
             requirement_results=results,
             role_relevance_score=round(relevance, 4),
             comparable_assignment_count=len(comparable),
+            domain_evidence_required=any(requires_domain_evidence(req) for req in requirements),
+            domain_evidence_count=sum(
+                requires_domain_evidence(req)
+                and bool(results[req.id].evidence)
+                and (
+                    results[req.id].status in {MatchStatus.MATCHED, MatchStatus.PARTIAL}
+                    or results[req.id].relevant_unverified_evidence
+                )
+                for req in requirements
+            ),
             supporting_requirement_count=sum(
                 req.importance != RequirementImportance.INFORMATIONAL
                 and bool(results[req.id].evidence)
@@ -392,6 +428,9 @@ class MatchingEngine:
                         (project.description, True),
                         (project.outcomes, True),
                         (project.skills_summary, False),
+                        # A comparable assignment title is meaningful context,
+                        # but never proves personal proficiency on its own.
+                        (project.project_name, False),
                     )
                     for value, action in fields:
                         strength, snippet = positive_clause(
