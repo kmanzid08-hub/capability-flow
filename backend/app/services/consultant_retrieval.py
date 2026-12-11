@@ -304,6 +304,85 @@ class ConsultantEvidenceRetriever:
         )
         return vectors[0]
 
+    async def retrieve_comparison(
+        self,
+        query: str,
+        *,
+        limit: int = 100,
+        query_embedding: list[float] | None = None,
+        embedding_model: str | None = None,
+        embedded_fraction: float = 1.0,
+    ) -> tuple[list[RetrievalHit], list[RetrievalHit], list[RetrievalHit]]:
+        """Compute lexical and semantic person rankings from one scoped scan.
+
+        Fuse ranks instead of adding incompatible raw text and vector scores.
+        The semantic weight grows with measured evidence coverage; a missing
+        embedding is not evidence of a missing qualification.
+        """
+        limit = max(1, min(limit, 500))
+        if query_embedding is not None and len(query_embedding) != 1536:
+            raise ValueError("Expected 1536-dimensional query embedding")
+        lexical_query = " | ".join(sorted(query_terms(query))[:60])
+        if not lexical_query and query_embedding is None:
+            return [], [], []
+        parameters: dict[str, Any] = {
+            "org": self.organization_id, "query": lexical_query, "limit": limit,
+        }
+        lex = (
+            "ts_rank_cd(to_tsvector('simple', e.content), to_tsquery('simple', :query))"
+            if lexical_query else "0.0"
+        )
+        semantic = "0.0"
+        if query_embedding is not None:
+            parameters["embedding"] = (
+                "[" + ",".join(f"{float(v):.8f}" for v in query_embedding) + "]"
+            )
+            model_filter = ""
+            if embedding_model is not None:
+                parameters["embedding_model"] = embedding_model
+                model_filter = "OR e.embedding_model IS DISTINCT FROM :embedding_model "
+            semantic = (
+                "CASE WHEN e.embedding IS NULL " + model_filter
+                + "THEN 0.0 ELSE GREATEST(0.0, "
+                "1.0 - (e.embedding <=> CAST(:embedding AS vector))) END"
+            )
+        statement = text(
+            "WITH scored AS MATERIALIZED ("
+            "SELECT e.person_id, e.evidence_type, e.evidence_id, e.content, "
+            + lex + " AS lex, " + semantic + " AS sem "
+            "FROM consultant_evidence_index e JOIN people p "
+            "ON p.id=e.person_id AND p.organization_id=e.organization_id "
+            "WHERE e.organization_id=:org AND p.profile_status != 'ARCHIVED'"
+            "), lexical AS ("
+            "SELECT DISTINCT ON (person_id) person_id, evidence_type, evidence_id, content, "
+            "lex AS score FROM scored WHERE lex > 0 "
+            "ORDER BY person_id, lex DESC, evidence_id"
+            "), semantic AS ("
+            "SELECT DISTINCT ON (person_id) person_id, evidence_type, evidence_id, content, "
+            "sem AS score FROM scored WHERE sem > 0 "
+            "ORDER BY person_id, sem DESC, evidence_id"
+            ") SELECT 'lexical' AS mode, * FROM ("
+            "SELECT * FROM lexical ORDER BY score DESC, person_id LIMIT :limit"
+            ") l UNION ALL SELECT 'semantic' AS mode, * FROM ("
+            "SELECT * FROM semantic ORDER BY score DESC, person_id LIMIT :limit"
+            ") s"
+        )
+        rows = await self.session.execute(statement, parameters)
+        lexical: list[RetrievalHit] = []
+        semantic_hits: list[RetrievalHit] = []
+        for row in rows:
+            hit = RetrievalHit(
+                row.person_id, float(row.score), row.evidence_type,
+                row.evidence_id, row.content[:450],
+            )
+            (lexical if row.mode == "lexical" else semantic_hits).append(hit)
+        lexical.sort(key=lambda hit: (-hit.score, str(hit.person_id)))
+        semantic_hits.sort(key=lambda hit: (-hit.score, str(hit.person_id)))
+        hybrid = fuse_rankings(
+            lexical, semantic_hits, limit=limit, embedded_fraction=embedded_fraction,
+        )
+        return lexical, hybrid, semantic_hits
+
     async def retrieve(
         self,
         query: str,
@@ -312,74 +391,40 @@ class ConsultantEvidenceRetriever:
         query_embedding: list[float] | None = None,
         embedding_model: str | None = None,
     ) -> list[RetrievalHit]:
-        """Lexical + optional pgvector exact cosine distance, deduplicated by person.
+        _, hybrid, _ = await self.retrieve_comparison(
+            query, limit=limit, query_embedding=query_embedding,
+            embedding_model=embedding_model,
+        )
+        return hybrid
 
-        The SQL scope is always organization_id and returned IDs still require
-        final deterministic evaluation. No score here proves eligibility.
-        """
-        limit = max(1, min(limit, 500))
-        if query_embedding is not None and len(query_embedding) != 1536:
-            raise ValueError("Expected 1536-dimensional query embedding")
-        terms = query_terms(query)
-        # OR rather than AND: one evidence entry should not need to contain every
-        # qualification from a multi-requirement role description.
-        lexical_query = " | ".join(sorted(terms)[:60])
-        if not lexical_query and query_embedding is None:
-            return []
-        parameters: dict[str, Any] = {
-            "org": self.organization_id, "query": lexical_query, "limit": limit,
-        }
-        if query_embedding is not None:
-            parameters["embedding"] = (
-                "[" + ",".join(f"{float(v):.8f}" for v in query_embedding) + "]"
-            )
-        # First rank evidence inside each person's records, then rank persons.
-        # A global evidence-level LIMIT could otherwise exclude a qualified
-        # consultant whose many relevant records are dominated by another CV.
-        lexical_expression = (
-            "ts_rank_cd(to_tsvector('simple', e.content), "
-            "to_tsquery('simple', :query))"
-        )
-        semantic_expression = "0.0"
-        if query_embedding is not None:
-            if embedding_model is not None:
-                parameters["embedding_model"] = embedding_model
-            semantic_expression = (
-                "CASE WHEN e.embedding IS NULL "
-                + (
-                    "OR e.embedding_model IS DISTINCT FROM :embedding_model "
-                    if embedding_model is not None
-                    else ""
-                )
-                + "THEN 0.0 ELSE "
-                "GREATEST(0.0, 1.0 - (e.embedding <=> CAST(:embedding AS vector))) END"
-            )
-        score_expression = f"({lexical_expression} + {semantic_expression})"
-        statement = text(
-            "WITH scored AS ("
-            "SELECT e.person_id, e.evidence_type, e.evidence_id, e.content, "
-            + score_expression + " AS score, "
-            "ROW_NUMBER() OVER (PARTITION BY e.person_id ORDER BY "
-            + score_expression + " DESC, e.evidence_id) AS person_rank "
-            "FROM consultant_evidence_index e "
-            "JOIN people p ON p.id=e.person_id AND p.organization_id=e.organization_id "
-            "WHERE e.organization_id=:org AND p.profile_status != 'ARCHIVED'"
-            ") "
-            "SELECT person_id, evidence_type, evidence_id, content, score "
-            "FROM scored WHERE person_rank=1 AND score > 0 "
-            "ORDER BY score DESC, person_id LIMIT :limit"
-        )
-        results = await self.session.execute(statement, parameters)
-        best: dict[uuid.UUID, RetrievalHit] = {}
-        for row in results:
-            score = float(row.score or 0)
-            if score <= 0:
-                continue
-            hit = RetrievalHit(row.person_id, score, row.evidence_type, row.evidence_id,
-                               row.content[:450])
-            if row.person_id not in best or best[row.person_id].score < hit.score:
-                best[row.person_id] = hit
-        return sorted(best.values(), key=lambda hit: (-hit.score, str(hit.person_id)))[:limit]
+
+def fuse_rankings(
+    lexical: list[RetrievalHit],
+    semantic: list[RetrievalHit],
+    *,
+    limit: int,
+    embedded_fraction: float,
+) -> list[RetrievalHit]:
+    """Coverage-aware reciprocal rank fusion. Keep lexical as the sparse prior."""
+    if not semantic:
+        return lexical[:limit]
+    if not lexical:
+        return semantic[:limit]
+    semantic_weight = min(0.5, max(0.0, embedded_fraction) * 0.5)
+    if semantic_weight == 0:
+        return lexical[:limit]
+    scores: dict[uuid.UUID, float] = {}
+    evidence: dict[uuid.UUID, RetrievalHit] = {}
+    for hits, weight in ((lexical, 1.0 - semantic_weight), (semantic, semantic_weight)):
+        for rank, hit in enumerate(hits, start=1):
+            scores[hit.person_id] = scores.get(hit.person_id, 0.0) + weight / (60 + rank)
+            evidence.setdefault(hit.person_id, hit)
+    ordered = sorted(scores, key=lambda person: (-scores[person], str(person)))
+    return [
+        RetrievalHit(person, scores[person], evidence[person].evidence_type,
+                     evidence[person].evidence_id, evidence[person].excerpt)
+        for person in ordered[:limit]
+    ]
 
 
 def summarize_shadow_recall(
