@@ -28,7 +28,8 @@ _SPLIT_RE = re.compile(r"\s*(?:,|;|/|\bor\b)\s*", re.IGNORECASE)
 _AND_RE = re.compile(r"\s+and\s+", re.IGNORECASE)
 _COUNT_RE = re.compile(
     r"\b(?:at\s+least|minimum(?:\s+of)?|no\s+fewer\s+than)?\s*(\d+)\s+"
-    r"(?:similar\s+)?(?:assignment\s+)?(?:certificate|certificates|reference|references|"
+    r"(?:similar\s+)?(?:assignment\s+)?(?:completion\s+)?"
+    r"(?:certificate|certificates|reference|references|"
     r"letter|letters|document|documents)\b",
     re.IGNORECASE,
 )
@@ -151,7 +152,7 @@ def normalize_requirement_minimum_count(requirement: Any) -> int | None:
         return int(match.group(1))
     written = re.search(
         r"\b(one|two|three|four|five|six|seven|eight|nine|ten)"
-        r"\s*(?:\(\d+\))?\s+(?:similar\s+)?(?:assignment\s+)?"
+        r"\s*(?:\(\d+\))?\s+(?:similar\s+)?(?:assignment\s+)?(?:completion\s+)?"
         r"(?:certificates?|references?|letters?|documents?)\b",
         label, re.I,
     )
