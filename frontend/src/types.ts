@@ -406,6 +406,7 @@ export type MandatoryFinding = {
   label: string;
   status: MatchStatus;
   explanation: string | null;
+  reason?: string | null;
 };
 export type RetrievalCoverage = {
   enabled: boolean;
