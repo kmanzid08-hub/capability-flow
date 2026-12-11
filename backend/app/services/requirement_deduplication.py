@@ -68,20 +68,21 @@ def _duplicate(a: RequirementDraft, b: RequirementDraft, source: str) -> bool:
     ta, opa = _targets(a)
     tb, opb = _targets(b)
     if source_key(a.label) == source_key(b.label):
-        return ta == tb or not ta or not tb
+        return (ta == tb and (opa == opb or len(ta) <= 1)) or not ta or not tb
     if ta and ta == tb and (opa == opb or len(ta) == 1):
         return True
 
     # A single preferred degree with alternative fields, repeated by role
-    # aliases. The longer target list must contain the shorter one, and all
-    # the fields must be literally present in the same source clause.
+    # aliases. Reconstruct alternatives only from an explicit source list.
     longer_quote = max((qa, qb), key=len)
+    source_label = max((a.source_excerpt or "", b.source_excerpt or ""), key=len)
     if (
         kind == RequirementType.EDUCATION
         and _single_preferred_degree(longer_quote)
         and a.importance == b.importance == RequirementImportance.PREFERRED
         and a.minimum_degree_level
-        and ta and tb and (ta <= tb or tb <= ta)
+        and ta and tb
+        and (ta <= tb or tb <= ta or "," in source_label or " or " in source_label.lower())
         and all(f" {item} " in f" {longer_quote} " for item in ta | tb)
         and opa != "all_of" and opb != "all_of"
     ):
@@ -115,6 +116,15 @@ def _merge(a: RequirementDraft, b: RequirementDraft) -> RequirementDraft:
         else RequirementImportance.INFORMATIONAL
     )
     notes = list(dict.fromkeys(item for item in (a.notes, b.notes) if item))
+    quote = max((a.source_excerpt or "", b.source_excerpt or ""), key=len)
+    if (
+        normalize_requirement_type(a) == RequirementType.EDUCATION
+        and _single_preferred_degree(source_key(quote))
+        and len(quote) <= 500 and ("," in quote or " or " in quote.lower())
+    ):
+        full = chosen.model_copy(update={"label": " ".join(quote.split()), "operator": "one_of"})
+        if ta | tb <= _targets(full)[0]:
+            chosen = full
     return chosen.model_copy(update={
         "importance": importance,
         "weight": max(a.weight, b.weight),
