@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import perf_counter
 from types import SimpleNamespace
 from typing import BinaryIO
 
@@ -91,7 +92,7 @@ class TeamConstraintAssessment:
 
 def _candidate_rank_key(
     item: CandidateEvaluation,
-) -> tuple[int, bool, bool, float, float]:
+) -> tuple[int, bool, bool, float, float, float]:
     support = getattr(item, "supporting_requirement_count", None)
     priority = (
         {"qualified": 3, "verification": 2, "partial": 1, "unsupported": 0}[
@@ -102,6 +103,8 @@ def _candidate_rank_key(
         priority,
         not item.mandatory_failed,
         not item.mandatory_unverified,
+        # Small tie-break credit for actual comparable project assignments.
+        float(item.score) + min(3.0, getattr(item, "comparable_assignment_count", 0) * 0.5),
         float(item.score),
         float(item.role_relevance_score),
     )
@@ -1076,6 +1079,9 @@ class OpportunityService:
         # CPU-heavy matching so PostgreSQL cannot kill it as idle-in-transaction.
         await self.session.commit()
 
+        analysis_started = perf_counter()
+        performance: list[dict[str, object]] = []
+        index_started = perf_counter()
         rag_shadow_ready = False
         rag_roles: list[dict[str, object]] = []
         rag_report: dict[str, object] = {
@@ -1143,6 +1149,7 @@ class OpportunityService:
                 logger.exception("RAG shadow index failed; baseline matching remains active")
 
         self._save_diagnostic(analysis, "retrieval", rag_report)
+        index_seconds = round(perf_counter() - index_started, 3)
         await self.session.commit()
         role_sets: list[RoleCandidateSet] = []
         role_candidate_counts: list[dict[str, object]] = []
@@ -1177,16 +1184,17 @@ class OpportunityService:
                 continue
             await self.session.commit()
 
+            evaluation_started = perf_counter()
             evaluations: list[CandidateEvaluation] = []
-            for profile_index, profile in enumerate(profiles, start=1):
-                evaluations.append(self.matching.evaluate(profile, requirements, role.title))
+            # Pure evaluation uses already loaded ORM fields; no session access
+            # inside the threadpool. Bound memory while keeping the event loop free.
+            for offset in range(0, len(profiles), 16):
+                evaluations.extend(await run_in_threadpool(
+                    self.matching.evaluate_batch,
+                    profiles[offset:offset + 16], requirements, role.title,
+                ))
                 if len(evaluations) >= prune_threshold:
                     _retain_top_candidate_evaluations(evaluations, candidate_limit)
-
-                # Matching is CPU-bound Python. Yield regularly so the API can answer
-                # Render health checks while an embedded worker is analyzing an opportunity.
-                if profile_index % 10 == 0:
-                    await asyncio.sleep(0)
 
             _retain_top_candidate_evaluations(evaluations, candidate_limit)
             role_candidate_counts.append({
@@ -1197,6 +1205,8 @@ class OpportunityService:
                     for state in ("qualified", "verification", "partial", "unsupported")
                 },
             })
+            evaluation_seconds = round(perf_counter() - evaluation_started, 3)
+            retrieval_started = perf_counter()
             if rag_shadow_ready:
                 try:
                     query = " ".join(
@@ -1311,9 +1321,13 @@ class OpportunityService:
                         "RAG shadow retrieval failed: opportunity=%s role=%s",
                         opportunity.id, role.id,
                     )
+            retrieval_seconds = round(perf_counter() - retrieval_started, 3)
+            persist_started = perf_counter()
             persisted: list[tuple[CandidateMatch, CandidateEvaluation]] = []
+            requirement_rows: list[RequirementMatch] = []
             for rank, evaluation in enumerate(evaluations, start=1):
                 match = CandidateMatch(
+                    id=uuid.uuid4(),
                     organization_id=self.organization_id,
                     opportunity_id=opportunity.id,
                     analysis_id=analysis.id,
@@ -1335,10 +1349,9 @@ class OpportunityService:
                     ),
                 )
                 self.repo.add(match)
-                await self.session.flush()
                 for requirement in requirements:
                     result = evaluation.requirement_results[requirement.id]
-                    self.repo.add(
+                    requirement_rows.append(
                         RequirementMatch(
                             organization_id=self.organization_id,
                             candidate_match_id=match.id,
@@ -1357,6 +1370,10 @@ class OpportunityService:
                         )
                     )
                 persisted.append((match, evaluation))
+            # Parent IDs are allocated before insert; one batched flush for
+            # all parents, then batch the child rows instead of N network flushes.
+            await self.session.flush()
+            self.session.add_all(requirement_rows)
             if persisted:
                 best_evaluation_by_role[role.id] = persisted[0][1]
                 best_unverified_by_role[role.id] = persisted[0][1].mandatory_unverified
@@ -1370,6 +1387,24 @@ class OpportunityService:
             )
             self._save_diagnostic(analysis, "retrieval", {
                 **rag_report, "roles": list(rag_roles),
+            })
+            await self.session.commit()
+            row = {
+                "role": role.title, "profiles": len(profiles),
+                "retained": len(evaluations), "requirements": len(requirements),
+                "evaluation_seconds": evaluation_seconds,
+                "retrieval_seconds": retrieval_seconds,
+                "persistence_seconds": round(perf_counter() - persist_started, 3),
+            }
+            performance.append(row)
+            logger.info(
+                "Matching stage timing: role=%s evaluate=%.3fs retrieval=%.3fs persist=%.3fs",
+                role.id, evaluation_seconds, retrieval_seconds, row["persistence_seconds"],
+            )
+            self._save_diagnostic(analysis, "performance", {
+                "index_seconds": index_seconds,
+                "roles": list(performance),
+                "elapsed_seconds": round(perf_counter() - analysis_started, 3),
             })
             await self.session.commit()
 
