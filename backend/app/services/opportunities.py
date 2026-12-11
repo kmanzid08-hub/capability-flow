@@ -1156,6 +1156,7 @@ class OpportunityService:
         best_unverified_by_role: dict[uuid.UUID, bool] = {}
         best_evaluation_by_role: dict[uuid.UUID, CandidateEvaluation] = {}
         requirements_by_role: dict[uuid.UUID, list[OpportunityRequirement]] = {}
+        persisted_by_assignment: dict[tuple[object, uuid.UUID], CandidateMatch] = {}
         candidate_limit = self.settings.opportunity_max_candidates_per_role
         prune_threshold = max(candidate_limit * 2, candidate_limit + 1)
 
@@ -1381,6 +1382,7 @@ class OpportunityService:
                         )
                     )
                 persisted.append((match, evaluation))
+                persisted_by_assignment[(role.id, evaluation.person.id)] = match
             # Parent IDs are allocated before insert; one batched flush for
             # all parents, then batch the child rows instead of N network flushes.
             await self.session.flush()
@@ -1620,12 +1622,8 @@ class OpportunityService:
             self.repo.add(team)
             await self.session.flush()
             for assignment in option.assignments:
-                candidate_match = await self.session.scalar(
-                    select(CandidateMatch).where(
-                        CandidateMatch.analysis_id == analysis.id,
-                        CandidateMatch.role_id == assignment.role_id,
-                        CandidateMatch.person_id == assignment.candidate.person.id,
-                    )
+                candidate_match = persisted_by_assignment.get(
+                    (assignment.role_id, assignment.candidate.person.id)
                 )
 
                 if candidate_match is None:
