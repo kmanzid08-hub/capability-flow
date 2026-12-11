@@ -350,7 +350,9 @@ class MatchingEngine:
     def _skill(self, profile: PersonProfile, req: RequirementLike) -> RequirementEvaluation:
         targets = self._targets(req)
         operator = normalize(req.operator or "match").replace(" ", "_")
-        groups = component_groups(req.label, targets, operator)
+        groups = component_groups(
+            req.label, targets, operator, getattr(req, "source_excerpt", None),
+        )
         evidence: list[Evidence] = []
         confirmed: list[str] = []
         possible: list[str] = []
@@ -372,7 +374,7 @@ class MatchingEngine:
                     )
                     if enough_years and not req.evidence_required:
                         verified = True
-                    elif skill.years_experience is not None:
+                    elif not enough_years and skill.years_experience is not None:
                         short_duration = True
                     score = 1.0 if enough_years else 0.70
                     if score > best_score:
@@ -924,8 +926,11 @@ class MatchingEngine:
             )
 
         duration_matches = strengths_by_target[targets[0]] if duration_scope else matches
+        strong_duration_matches = [
+            (record, strength) for record, strength in duration_matches if strength >= 0.88
+        ]
         months = unique_duration_months(
-            (record.start_date, record.end_date) for record, _ in duration_matches
+            (record.start_date, record.end_date) for record, _ in strong_duration_matches
             if record.start_date and record.end_date
         )
         years = months / 12
@@ -934,6 +939,7 @@ class MatchingEngine:
             record for record, _ in duration_matches
             if not record.start_date or not record.end_date
         ]
+        near_duration = any(strength < 0.88 for _, strength in duration_matches)
         if operator == "all_of" and targets:
             # Combined duration is not proof of the duration of every dimension.
             # Unless the source says "each", ambiguous shared durations need
@@ -942,8 +948,8 @@ class MatchingEngine:
                 per_target_years = [
                     unique_duration_months(
                         (record.start_date, record.end_date)
-                        for record, _ in strengths_by_target[target]
-                        if record.start_date and record.end_date
+                        for record, strength in strengths_by_target[target]
+                        if strength >= 0.88 and record.start_date and record.end_date
                     ) / 12
                     for target in targets
                 ]
@@ -974,14 +980,14 @@ class MatchingEngine:
         ]
 
         if minimum and years < minimum:
-            if undated:
+            if undated or near_duration:
                 return RequirementEvaluation(
                     MatchStatus.UNVERIFIED,
                     min(0.72, max(0.5, years / minimum if minimum else 0.5)),
                     evidence,
                     (
                         f"Verified non-overlapping relevant experience is {years:.1f} years, "
-                        "and additional relevant project evidence has no recorded dates."
+                        "and additional relevant records need date or scope verification."
                     ),
                     relevant_unverified_evidence=True,
                 )
@@ -1069,27 +1075,29 @@ class MatchingEngine:
                 dedup[key] = (record, strength)
         matches = sorted(dedup.values(), key=lambda pair: pair[1], reverse=True)
 
-        if req.minimum_count and len(matches) < req.minimum_count:
-            score = min(0.85, len(matches) / req.minimum_count)
+        strong_matches = [(record, score) for record, score in matches if score >= 0.88]
+        if req.minimum_count and len(strong_matches) < req.minimum_count:
+            score = min(0.85, len(strong_matches) / req.minimum_count)
             return RequirementEvaluation(
                 MatchStatus.UNVERIFIED,
                 score,
                 [Evidence(record.source, record.label, record.detail) for record, _ in matches[:5]],
-                f"Recorded {len(matches)} comparable projects vs {req.minimum_count} required; "
+                f"Recorded {len(strong_matches)} strongly comparable projects "
+                f"vs {req.minimum_count} required; "
                 "additional project evidence needs verification.",
                 relevant_unverified_evidence=bool(matches),
             )
 
         if req.minimum_years:
             months = unique_duration_months(
-                (record.start_date, record.end_date) for record, _ in matches
+                (record.start_date, record.end_date) for record, _ in strong_matches
                 if record.start_date and record.end_date
             )
             years = months / 12
             undated = [
                 record for record, _ in matches if not record.start_date or not record.end_date
             ]
-            if years < req.minimum_years and undated:
+            if years < req.minimum_years and (undated or len(strong_matches) < len(matches)):
                 return RequirementEvaluation(
                     MatchStatus.UNVERIFIED,
                     0.55,
@@ -1099,7 +1107,7 @@ class MatchingEngine:
                     ],
                     (
                         f"Verified non-overlapping relevant project duration is {years:.1f} years, "
-                        "but some relevant projects have no recorded dates."
+                        "but some relevant projects need date or scope verification."
                     ),
                     relevant_unverified_evidence=True,
                 )
