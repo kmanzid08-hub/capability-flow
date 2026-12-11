@@ -337,11 +337,13 @@ export function OpportunityPage() {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <StatusBadge
-                  value={opportunity.status === "ready" && analysis?.readiness_score !== 100
+                  value={opportunity.status === "ready" &&
+                    !(analysis?.analysis_diagnostics?.readiness && analysis.readiness_score === 100)
                     ? "needs_review" : opportunity.status}
-                  label={opportunity.status === "ready" && analysis?.readiness_score !== 100
-                    ? "Staffing needs review" : opportunity.status === "ready"
-                    ? "Verified staffing" : undefined}
+                  label={opportunity.status === "ready"
+                    ? analysis?.analysis_diagnostics?.readiness && analysis.readiness_score === 100
+                      ? "Verified staffing" : "Staffing needs review"
+                    : undefined}
                 />
 
                 {analysis && (
