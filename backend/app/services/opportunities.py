@@ -1098,8 +1098,12 @@ class OpportunityService:
             "roles": rag_roles,
         }
         embedding_key = self.settings.rag_embedding_api_key
-        if not embedding_key and self.settings.rag_embedding_provider == "gemini":
-            embedding_key = get_settings().gemini_api_key
+        if not embedding_key:
+            embedding_key = (
+                get_settings().gemini_api_key
+                if self.settings.rag_embedding_provider == "gemini"
+                else get_settings().openai_api_key
+            )
         if self.settings.rag_shadow_enabled:
             # Shadow index maintenance uses a separate transaction so failures
             # cannot interrupt opportunity analysis or matching.
