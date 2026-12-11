@@ -133,6 +133,13 @@ def normalize_requirement_type(requirement: Any) -> RequirementType:
 
     label = str(getattr(requirement, "label", "") or "").strip()
     original_name = _type_name(requirement)
+    # Documentary support mentioned inside a duration clause is not a
+    # replacement for the actual experience criterion.
+    if original_name in {"experience", "project_experience"} and (
+        getattr(requirement, "minimum_years", None) is not None
+        or re.search(r"\byears?\b", label, re.I)
+    ):
+        return RequirementType(original_name)
     if _DOCUMENT_EVIDENCE_RE.search(label):
         return RequirementType.DOCUMENT
     try:
