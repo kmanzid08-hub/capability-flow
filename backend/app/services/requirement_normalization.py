@@ -35,6 +35,7 @@ _COUNT_RE = re.compile(
 )
 _DOCUMENT_EVIDENCE_RE = re.compile(
     r"\b(?:similar\s+assignment\s+certificates?|certificates?\s+of\s+(?:good\s+)?completion|"
+    r"certificates?\s+of\s+(?:rendered\s+services|services\s+rendered)|"
     r"completion\s+certificates?|reference\s+letters?|client\s+references?|"
     r"proof\s+of\s+(?:similar\s+)?assignments?|documentary\s+evidence|supporting\s+documents?)\b",
     re.IGNORECASE,
