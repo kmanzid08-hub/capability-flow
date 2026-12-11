@@ -19,6 +19,9 @@ def _evaluation(
     mandatory_unverified: bool = False,
     role_relevance_score: float = 0.0,
     supporting_requirement_count: int | None = None,
+    domain_evidence_required: bool = False,
+    domain_evidence_count: int | None = None,
+    comparable_assignment_count: int = 0,
 ) -> CandidateEvaluation:
     return cast(
         CandidateEvaluation,
@@ -32,6 +35,9 @@ def _evaluation(
             requirement_results={},
             role_relevance_score=role_relevance_score,
             supporting_requirement_count=supporting_requirement_count,
+            domain_evidence_required=domain_evidence_required,
+            domain_evidence_count=domain_evidence_count,
+            comparable_assignment_count=comparable_assignment_count,
         ),
     )
 
@@ -169,3 +175,31 @@ def test_credible_staffing_never_duplicates_a_person() -> None:
     assert len(result.assignments) == 2
     assert {member.candidate.person.id for member in result.assignments} == {1, 2}
     assert result.mandatory_constraints_satisfied
+
+
+def test_credible_staffing_does_not_assign_generic_academic_only_candidate() -> None:
+    academic = _evaluation(
+        1, 92, mandatory_unverified=True, supporting_requirement_count=1,
+        domain_evidence_required=True, domain_evidence_count=0,
+    )
+    relevant = _evaluation(
+        2, 70, mandatory_unverified=True, supporting_requirement_count=1,
+        domain_evidence_required=True, domain_evidence_count=1,
+    )
+    options = TeamOptimizer().build_credible([
+        RoleCandidateSet("a", "A", 1, [academic, relevant]),
+    ], 1)
+    assert options[0].assignments[0].candidate.person.id == 2
+    assert staffing_class(academic) == "partial"
+
+
+def test_comparable_projects_break_close_ranking_tie_without_overriding_compliance() -> None:
+    generic = _evaluation(1, 75, mandatory_unverified=True, supporting_requirement_count=1)
+    comparable = _evaluation(
+        2, 73, mandatory_unverified=True, supporting_requirement_count=1,
+        comparable_assignment_count=2,
+    )
+    verified = _evaluation(3, 50, supporting_requirement_count=1)
+    options = [generic, comparable, verified]
+    _retain_top_candidate_evaluations(options, 3)
+    assert [option.person.id for option in options] == [3, 2, 1]
