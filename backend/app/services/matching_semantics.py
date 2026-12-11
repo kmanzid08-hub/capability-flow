@@ -153,10 +153,12 @@ class TextEvidence:
     end_date: str | None = None
 
 
+@lru_cache(maxsize=8192)
 def normalize_text(value: str | None) -> str:
     return " ".join((value or "").lower().replace("-", " ").replace("_", " ").split())
 
 
+@lru_cache(maxsize=8192)
 def _token_stem(token: str) -> str:
     token = token.strip().lower()
     canonical_prefixes = {
@@ -201,6 +203,7 @@ def _concept_group(value: str) -> int | None:
     return None
 
 
+@lru_cache(maxsize=16384)
 def semantic_strength(haystack: str | None, needle: str | None) -> float:
     """Conservative, directional semantic similarity for qualification evidence.
 
@@ -216,7 +219,7 @@ def semantic_strength(haystack: str | None, needle: str | None) -> float:
         return 0.0
     if h == n:
         return 1.0
-    if re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", h):
+    if n in h and re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", h):
         return 0.98
 
     h_group = _concept_group(h)
@@ -224,7 +227,8 @@ def semantic_strength(haystack: str | None, needle: str | None) -> float:
     if h_group is not None and h_group == n_group:
         return 0.92
     if n_group is not None and any(
-        re.search(r"(?<!\w)" + re.escape(normalize_text(alias)) + r"(?!\w)", h)
+        normalize_text(alias) in h
+        and re.search(r"(?<!\w)" + re.escape(normalize_text(alias)) + r"(?!\w)", h)
         for alias in _CONCEPT_GROUPS[n_group]
     ):
         # Profile fields are often full sentences. An explicit known synonym inside a longer
