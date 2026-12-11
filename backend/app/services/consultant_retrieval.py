@@ -97,54 +97,57 @@ class ConsultantEvidenceRetriever:
         self.organization_id = organization_id
 
     async def refresh(self, profiles: list[PersonProfile]) -> int:
-        """Incremental, tenant-scoped sync. Never delete records for omitted profiles."""
-        count = 0
+        """Sync changed evidence with bounded batches; never delete omitted profiles."""
+        if not profiles:
+            return 0
+        existing_result = await self.session.execute(
+            text(
+                "SELECT person_id, evidence_type, evidence_id, content_hash "
+                "FROM consultant_evidence_index WHERE organization_id=:org"
+            ),
+            {"org": self.organization_id},
+        )
+        selected = {profile.person.id for profile in profiles}
+        existing = {
+            (row.person_id, row.evidence_type, row.evidence_id): row.content_hash
+            for row in existing_result if row.person_id in selected
+        }
+        changed: list[dict[str, Any]] = []
+        current: set[tuple[uuid.UUID, str, uuid.UUID]] = set()
         for profile in profiles:
-            records = evidence_records(profile)
-            existing_result = await self.session.execute(
-                text(
-                    "SELECT evidence_type, evidence_id, content_hash "
-                    "FROM consultant_evidence_index "
-                    "WHERE organization_id=:org AND person_id=:person"
-                ),
-                {"org": self.organization_id, "person": profile.person.id},
-            )
-            existing = {(row.evidence_type, row.evidence_id): row.content_hash
-                        for row in existing_result}
-            current = {(record.evidence_type, record.evidence_id) for record in records}
-            for record in records:
-                key = (record.evidence_type, record.evidence_id)
-                if existing.get(key) == record.digest:
-                    continue
-                await self.session.execute(
-                    text(
-                        "INSERT INTO consultant_evidence_index "
-                        "(organization_id, person_id, evidence_type, evidence_id, content, "
-                        "content_hash, embedding_model, embedding) "
-                        "VALUES (:org, :person, :kind, :evidence, :content, :digest, NULL, NULL) "
-                        "ON CONFLICT (organization_id, person_id, evidence_type, evidence_id) "
-                        "DO UPDATE SET content=EXCLUDED.content, "
-                        "content_hash=EXCLUDED.content_hash, embedding=NULL, "
-                        "embedding_model=NULL, updated_at=now()"
-                    ),
-                    {
+            for record in evidence_records(profile):
+                key = (record.person_id, record.evidence_type, record.evidence_id)
+                current.add(key)
+                if existing.get(key) != record.digest:
+                    changed.append({
                         "org": self.organization_id, "person": record.person_id,
                         "kind": record.evidence_type, "evidence": record.evidence_id,
                         "content": record.content, "digest": record.digest,
-                    },
-                )
-                count += 1
-            for kind, evidence_id in existing.keys() - current:
-                await self.session.execute(
-                    text(
-                        "DELETE FROM consultant_evidence_index "
-                        "WHERE organization_id=:org AND person_id=:person "
-                        "AND evidence_type=:kind AND evidence_id=:evidence"
-                    ),
-                    {"org": self.organization_id, "person": profile.person.id,
-                     "kind": kind, "evidence": evidence_id},
-                )
-        return count
+                    })
+        upsert = text(
+            "INSERT INTO consultant_evidence_index "
+            "(organization_id, person_id, evidence_type, evidence_id, content, "
+            "content_hash, embedding_model, embedding) "
+            "VALUES (:org, :person, :kind, :evidence, :content, :digest, NULL, NULL) "
+            "ON CONFLICT (organization_id, person_id, evidence_type, evidence_id) "
+            "DO UPDATE SET content=EXCLUDED.content, "
+            "content_hash=EXCLUDED.content_hash, embedding=NULL, "
+            "embedding_model=NULL, updated_at=now() "
+            "WHERE consultant_evidence_index.content_hash IS DISTINCT FROM EXCLUDED.content_hash"
+        )
+        for offset in range(0, len(changed), 250):
+            await self.session.execute(upsert, changed[offset:offset + 250])
+        removed = [
+            {"org": self.organization_id, "person": person, "kind": kind, "evidence": eid}
+            for person, kind, eid in existing.keys() - current
+        ]
+        delete = text(
+            "DELETE FROM consultant_evidence_index WHERE organization_id=:org "
+            "AND person_id=:person AND evidence_type=:kind AND evidence_id=:evidence"
+        )
+        for offset in range(0, len(removed), 250):
+            await self.session.execute(delete, removed[offset:offset + 250])
+        return len(changed)
 
     async def coverage(self, model_id: str) -> dict[str, int]:
         result = await self.session.execute(
