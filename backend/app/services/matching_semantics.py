@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
 from difflib import SequenceMatcher
+from functools import lru_cache
 
 from app.core.partial_dates import partial_date_representative
 
@@ -182,14 +183,16 @@ def _token_stem(token: str) -> str:
     return token
 
 
-def meaningful_tokens(value: str | None) -> set[str]:
-    return {
+@lru_cache(maxsize=4096)
+def meaningful_tokens(value: str | None) -> frozenset[str]:
+    return frozenset(
         _token_stem(token)
-        for token in normalize_text(value).split()
+        for token in re.findall(r"\b\w+\b", normalize_text(value))
         if len(token) > 2 and token not in _STOPWORDS
-    }
+    )
 
 
+@lru_cache(maxsize=4096)
 def _concept_group(value: str) -> int | None:
     normalized = normalize_text(value)
     for index, aliases in enumerate(_CONCEPT_GROUPS):
@@ -213,7 +216,7 @@ def semantic_strength(haystack: str | None, needle: str | None) -> float:
         return 0.0
     if h == n:
         return 1.0
-    if n in h:
+    if re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", h):
         return 0.98
 
     h_group = _concept_group(h)
@@ -221,7 +224,8 @@ def semantic_strength(haystack: str | None, needle: str | None) -> float:
     if h_group is not None and h_group == n_group:
         return 0.92
     if n_group is not None and any(
-        normalize_text(alias) in h for alias in _CONCEPT_GROUPS[n_group]
+        re.search(r"(?<!\w)" + re.escape(normalize_text(alias)) + r"(?!\w)", h)
+        for alias in _CONCEPT_GROUPS[n_group]
     ):
         # Profile fields are often full sentences. An explicit known synonym inside a longer
         # evidence sentence should still satisfy the requested concept.
@@ -253,7 +257,9 @@ def semantic_strength(haystack: str | None, needle: str | None) -> float:
 
     # Fuzzy matching is only a spelling/reordering fallback when phrases have similar
     # information density. It must not turn a one-word generic field into a specific domain.
-    if abs(len(h_tokens) - len(n_tokens)) <= 1:
+    if h_tokens & n_tokens and max(len(h), len(n)) <= 160 and (
+        abs(len(h_tokens) - len(n_tokens)) <= 1
+    ):
         ratio = SequenceMatcher(None, h, n).ratio()
         if ratio >= 0.88:
             return 0.75
@@ -266,7 +272,9 @@ def best_strength(texts: Iterable[str | None], target: str) -> float:
 
 def has_leadership_signal(texts: Iterable[str | None]) -> bool:
     normalized = " ".join(normalize_text(text) for text in texts if text)
-    return any(term in normalized for term in _LEADERSHIP_TERMS)
+    return any(term in normalized for term in _LEADERSHIP_TERMS) or bool(
+        re.search(r"\b(?:lead|chief|head of)\s+[a-z]", normalized)
+    )
 
 
 def requirement_needs_leadership(label: str | None) -> bool:

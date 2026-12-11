@@ -21,7 +21,9 @@ def evaluate(export: dict, labels: dict) -> list[dict]:
         if any(type(value) is not bool for value in judgments.values()):
             raise ValueError("Labels must be JSON booleans")
         truth = {uuid.UUID(key): value for key, value in judgments.items()}
-        for method in ("lexical", "hybrid"):
+        for method in ("lexical", "hybrid", "semantic"):
+            if method not in role["benchmark"]:
+                continue
             ranking = [uuid.UUID(value) for value in role["benchmark"][method]]
             for k in (10, 25, 50):
                 counts = labeled_retrieval_metrics(ranking, truth, k)

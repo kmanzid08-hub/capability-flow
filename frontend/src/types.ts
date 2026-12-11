@@ -306,6 +306,19 @@ export type OpportunityAnalysis = {
       candidate_counts?: { role: string; quantity: number; qualified: number; verification: number; partial: number; unsupported: number }[];
       candidate_pool_limit_per_role: number;
     };
+    performance?: {
+      index_seconds: number;
+      elapsed_seconds: number;
+      roles: {
+        role: string;
+        profiles: number;
+        retained: number;
+        requirements: number;
+        evaluation_seconds: number;
+        retrieval_seconds: number;
+        persistence_seconds: number;
+      }[];
+    };
     retrieval?: {
       enabled: boolean;
       status: string;
@@ -326,7 +339,10 @@ export type OpportunityAnalysis = {
         lexical_retained?: number;
         retrieved?: number;
         role_id?: string;
-        benchmark?: { lexical: string[]; hybrid: string[] };
+        benchmark?: { lexical: string[]; hybrid: string[]; semantic?: string[] };
+        fusion?: string;
+        embedding_fraction?: number;
+        semantic_only_retained?: number;
         shortlists?: { limit: number; baseline: number; lexical_retained: number; hybrid_retained: number; eligible: number; lexical_eligible: number; hybrid_eligible: number }[];
       }[];
     };
@@ -390,6 +406,7 @@ export type MandatoryFinding = {
   label: string;
   status: MatchStatus;
   explanation: string | null;
+  reason?: string | null;
 };
 export type RetrievalCoverage = {
   enabled: boolean;

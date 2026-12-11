@@ -55,11 +55,13 @@ export function RecommendedTeams({
   selectedTeamId,
   analysisStatus,
   rolesCount,
+  onReviewRole,
 }: {
   opportunityId: string;
   selectedTeamId: string | null;
   analysisStatus: string | undefined;
   rolesCount: number;
+  onReviewRole: (roleId: string) => void;
 }) {
   const { canManage } = useWorkspace();
   const queryClient = useQueryClient();
@@ -127,6 +129,7 @@ export function RecommendedTeams({
     );
   }
 
+  const primary = query.data[0];
   return (
     <div className="grid gap-5">
       {query.data.map(
@@ -162,17 +165,32 @@ export function RecommendedTeams({
                   )}
                 </div>
 
-                <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-500">
-                  {team.explanation ||
-                    "Recommended from the strongest non-conflicting internal assignments."}
+                <p className="mt-2 text-sm text-slate-600">
+                  {team.members.length}/{team.required_slots ?? team.members.length} positions assigned ·{" "}
+                  {team.members.filter(m => m.staffing_status === "qualified").length} fully verified ·{" "}
+                  {team.vacancies?.reduce((n, vacancy) => n + vacancy.quantity, 0) ?? 0} vacant
                 </p>
+                {index > 0 && (
+                  <p className="mt-1 text-xs text-slate-500">
+                    {Math.round((team.score - primary.score) * 10) / 10 === 0 ? "Same average fit" :
+                      `${(team.score - primary.score).toFixed(1)} percentage points vs first option`}
+                    {" · "}
+                    {team.members.filter(member => !primary.members.some(
+                      original => original.role_id === member.role_id && original.person_id === member.person_id
+                    )).length} changed assignments
+                  </p>
+                )}
+                {team.explanation && (
+                  <details className="mt-2 text-xs text-slate-500">
+                    <summary className="cursor-pointer font-medium text-slate-700">Assessment details</summary>
+                    <p className="mt-2 max-w-2xl leading-5">{team.explanation}</p>
+                  </details>
+                )}
               </div>
 
               <div className="text-right">
                 <p className="font-serif text-4xl text-evergreen">
-                  {Math.round(
-                    team.score,
-                  )}
+                  {team.score.toFixed(1)}
                   %
                 </p>
                 <p className="text-xs text-slate-400">
@@ -184,33 +202,36 @@ export function RecommendedTeams({
             <div className="mt-6 grid gap-3 md:grid-cols-2">
               {team.members.map(
                 (member) => (
-                  <Link
-                    key={member.id}
-                    to={`/people/${member.person_id}`}
-                    className="cf-record hover:border-evergreen/30 hover:bg-slate-50"
-                  >
+                  <div key={member.id} className="cf-record">
                     <p className="text-xs font-bold uppercase tracking-wider text-evergreen">
                       {member.role_title ??
                         "Assigned role"}
                     </p>
-                    <p className="mt-2 font-semibold">
-                      {member.person_name ??
-                        "Unnamed person"}
-                    </p>
+                    <Link to={`/people/${member.person_id}`} className="mt-2 block font-semibold hover:underline">
+                      {member.person_name ?? "Unnamed person"}
+                    </Link>
                     <p className="mt-1 text-sm text-slate-500">
                       {Math.round(member.assignment_score)}% role match ·{" "}
                       {staffingLabel(member.staffing_status)}
                     </p>
                     {!!member.mandatory_findings?.length && (
-                      <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-slate-600">
-                        {member.mandatory_findings.map((finding, i) => (
-                          <li key={i}>{finding.label} — {finding.status.replaceAll("_", " ")}
-                            {finding.explanation && `: ${finding.explanation}`}
-                          </li>
-                        ))}
-                      </ul>
+                      <details className="mt-2 text-xs text-slate-600">
+                        <summary className="cursor-pointer font-medium">
+                          {member.mandatory_findings.length} mandatory items to resolve
+                        </summary>
+                        <ul className="mt-2 list-disc space-y-2 pl-4">
+                          {member.mandatory_findings.map((finding, i) => (
+                            <li key={i}><strong>{finding.label}</strong> — {finding.reason ?? finding.status.replaceAll("_", " ")}
+                              {finding.explanation && <p className="mt-1">{finding.explanation}</p>}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
                     )}
-                  </Link>
+                    <button type="button" className="mt-3 text-xs font-medium underline" onClick={() => onReviewRole(member.role_id)}>
+                      Compare candidates and evidence
+                    </button>
+                  </div>
                 ),
               )}
               {team.vacancies?.map((vacancy) => (
@@ -218,8 +239,11 @@ export function RecommendedTeams({
                   <p className="text-xs font-semibold uppercase text-slate-500">{vacancy.role_title}</p>
                   <p className="mt-2 font-semibold">Vacant · {vacancy.quantity} needed</p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Review partial candidates or obtain a suitably qualified specialist.
+                    No eligible assignment established from the retained pool.
                   </p>
+                  <button type="button" className="mt-3 text-xs font-medium underline" onClick={() => onReviewRole(vacancy.role_id)}>
+                    Review candidates for this vacancy
+                  </button>
                 </div>
               ))}
             </div>

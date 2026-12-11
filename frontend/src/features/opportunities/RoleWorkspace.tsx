@@ -112,7 +112,7 @@ function RequirementResultRow({
                 "informational",
               )}{" "}
               · {Math.round(match.score * 100)}%
-              satisfied
+              evidence fit
             </p>
           </div>
         </div>
@@ -348,7 +348,7 @@ function CandidateCard({
               <p className="font-medium">Mandatory items to resolve</p>
               <ul className="mt-2 list-disc space-y-1 pl-4 text-xs text-slate-600">
                 {candidate.mandatory_findings.map((finding, i) => (
-                  <li key={i}>{finding.label} — {humanize(finding.status)}
+                  <li key={i}>{finding.label} — {finding.reason ?? humanize(finding.status)}
                     {finding.explanation && `: ${finding.explanation}`}
                   </li>
                 ))}

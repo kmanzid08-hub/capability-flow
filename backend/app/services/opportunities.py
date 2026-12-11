@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import perf_counter
 from types import SimpleNamespace
 from typing import BinaryIO
 
@@ -75,6 +76,7 @@ from app.services.team_optimizer import (
     TeamOption,
     credible_role_sets,
     distinct_assignments,
+    evidence_rank_score,
     staffing_class,
 )
 
@@ -91,7 +93,7 @@ class TeamConstraintAssessment:
 
 def _candidate_rank_key(
     item: CandidateEvaluation,
-) -> tuple[int, bool, bool, float, float]:
+) -> tuple[int, bool, bool, float, float, float]:
     support = getattr(item, "supporting_requirement_count", None)
     priority = (
         {"qualified": 3, "verification": 2, "partial": 1, "unsupported": 0}[
@@ -102,6 +104,8 @@ def _candidate_rank_key(
         priority,
         not item.mandatory_failed,
         not item.mandatory_unverified,
+        # Small tie-break credit for actual comparable project assignments.
+        evidence_rank_score(item),
         float(item.score),
         float(item.role_relevance_score),
     )
@@ -1076,6 +1080,9 @@ class OpportunityService:
         # CPU-heavy matching so PostgreSQL cannot kill it as idle-in-transaction.
         await self.session.commit()
 
+        analysis_started = perf_counter()
+        performance: list[dict[str, object]] = []
+        index_started = perf_counter()
         rag_shadow_ready = False
         rag_roles: list[dict[str, object]] = []
         rag_report: dict[str, object] = {
@@ -1143,12 +1150,14 @@ class OpportunityService:
                 logger.exception("RAG shadow index failed; baseline matching remains active")
 
         self._save_diagnostic(analysis, "retrieval", rag_report)
+        index_seconds = round(perf_counter() - index_started, 3)
         await self.session.commit()
         role_sets: list[RoleCandidateSet] = []
         role_candidate_counts: list[dict[str, object]] = []
         best_unverified_by_role: dict[uuid.UUID, bool] = {}
         best_evaluation_by_role: dict[uuid.UUID, CandidateEvaluation] = {}
         requirements_by_role: dict[uuid.UUID, list[OpportunityRequirement]] = {}
+        persisted_by_assignment: dict[tuple[object, uuid.UUID], CandidateMatch] = {}
         candidate_limit = self.settings.opportunity_max_candidates_per_role
         prune_threshold = max(candidate_limit * 2, candidate_limit + 1)
 
@@ -1177,16 +1186,17 @@ class OpportunityService:
                 continue
             await self.session.commit()
 
+            evaluation_started = perf_counter()
             evaluations: list[CandidateEvaluation] = []
-            for profile_index, profile in enumerate(profiles, start=1):
-                evaluations.append(self.matching.evaluate(profile, requirements, role.title))
+            # Pure evaluation uses already loaded ORM fields; no session access
+            # inside the threadpool. Bound memory while keeping the event loop free.
+            for offset in range(0, len(profiles), 16):
+                evaluations.extend(await run_in_threadpool(
+                    self.matching.evaluate_batch,
+                    profiles[offset:offset + 16], requirements, role.title,
+                ))
                 if len(evaluations) >= prune_threshold:
                     _retain_top_candidate_evaluations(evaluations, candidate_limit)
-
-                # Matching is CPU-bound Python. Yield regularly so the API can answer
-                # Render health checks while an embedded worker is analyzing an opportunity.
-                if profile_index % 10 == 0:
-                    await asyncio.sleep(0)
 
             _retain_top_candidate_evaluations(evaluations, candidate_limit)
             role_candidate_counts.append({
@@ -1197,6 +1207,8 @@ class OpportunityService:
                     for state in ("qualified", "verification", "partial", "unsupported")
                 },
             })
+            evaluation_seconds = round(perf_counter() - evaluation_started, 3)
+            retrieval_started = perf_counter()
             if rag_shadow_ready:
                 try:
                     query = " ".join(
@@ -1237,19 +1249,24 @@ class OpportunityService:
                                     "RAG query embedding unavailable; continuing lexically",
                                     exc_info=True,
                                 )
-                        lexical_hits = await retriever.retrieve(
-                            query, limit=self.settings.rag_shadow_limit,
+                        coverage = rag_report.get("coverage")
+                        fraction = (
+                            int(coverage.get("embedded_records", 0))
+                            / max(1, int(coverage.get("records", 0)))
+                            if isinstance(coverage, dict) else 0.0
                         )
-                        hits = await retriever.retrieve(
-                            query,
-                            limit=self.settings.rag_shadow_limit,
-                            query_embedding=embedding,
-                            embedding_model=(
-                                f"{self.settings.rag_embedding_provider}:"
-                                f"{self.settings.rag_embedding_model}"
-                                if embedding is not None
-                                else None
+                        lexical_hits, hits, semantic_hits = await asyncio.wait_for(
+                            retriever.retrieve_comparison(
+                                query,
+                                limit=self.settings.rag_shadow_limit,
+                                query_embedding=embedding,
+                                embedding_model=(
+                                    f"{self.settings.rag_embedding_provider}:"
+                                    f"{self.settings.rag_embedding_model}"
+                                ),
+                                embedded_fraction=fraction,
                             ),
+                            timeout=25,
                         )
                         baseline = [evaluation.person.id for evaluation in evaluations[:25]]
                         found, total = summarize_shadow_recall(
@@ -1263,7 +1280,7 @@ class OpportunityService:
                             coverage.get("embedded_records", 0)
                             if isinstance(coverage, dict) else 0
                         )
-                        semantic_used = embedding is not None and bool(vector_count)
+                        semantic_used = bool(semantic_hits) and bool(vector_count)
                         if semantic_used:
                             rag_report["status"] = "hybrid"
                         eligible_ids = {
@@ -1277,12 +1294,18 @@ class OpportunityService:
                             "retained": found,
                             "lexical_retained": lexical_found,
                             "retrieved": len(hits),
+                            "fusion": "coverage_weighted_rrf",
+                            "embedding_fraction": round(fraction, 4),
+                            "semantic_only_retained": summarize_shadow_recall(
+                                baseline, {hit.person_id for hit in semantic_hits}
+                            )[0],
                             "role_id": str(role.id),
                             # Tenant-scoped IDs enable an independent reviewer to
                             # benchmark retrieval without copying CV text.
                             "benchmark": {
                                 "lexical": [str(hit.person_id) for hit in lexical_hits[:50]],
                                 "hybrid": [str(hit.person_id) for hit in hits[:50]],
+                                "semantic": [str(hit.person_id) for hit in semantic_hits[:50]],
                             },
                             "shortlists": shortlist_metrics(
                                 baseline,
@@ -1311,9 +1334,13 @@ class OpportunityService:
                         "RAG shadow retrieval failed: opportunity=%s role=%s",
                         opportunity.id, role.id,
                     )
+            retrieval_seconds = round(perf_counter() - retrieval_started, 3)
+            persist_started = perf_counter()
             persisted: list[tuple[CandidateMatch, CandidateEvaluation]] = []
+            requirement_rows: list[RequirementMatch] = []
             for rank, evaluation in enumerate(evaluations, start=1):
                 match = CandidateMatch(
+                    id=uuid.uuid4(),
                     organization_id=self.organization_id,
                     opportunity_id=opportunity.id,
                     analysis_id=analysis.id,
@@ -1335,10 +1362,9 @@ class OpportunityService:
                     ),
                 )
                 self.repo.add(match)
-                await self.session.flush()
                 for requirement in requirements:
                     result = evaluation.requirement_results[requirement.id]
-                    self.repo.add(
+                    requirement_rows.append(
                         RequirementMatch(
                             organization_id=self.organization_id,
                             candidate_match_id=match.id,
@@ -1357,6 +1383,11 @@ class OpportunityService:
                         )
                     )
                 persisted.append((match, evaluation))
+                persisted_by_assignment[(role.id, evaluation.person.id)] = match
+            # Parent IDs are allocated before insert; one batched flush for
+            # all parents, then batch the child rows instead of N network flushes.
+            await self.session.flush()
+            self.session.add_all(requirement_rows)
             if persisted:
                 best_evaluation_by_role[role.id] = persisted[0][1]
                 best_unverified_by_role[role.id] = persisted[0][1].mandatory_unverified
@@ -1370,6 +1401,24 @@ class OpportunityService:
             )
             self._save_diagnostic(analysis, "retrieval", {
                 **rag_report, "roles": list(rag_roles),
+            })
+            await self.session.commit()
+            row = {
+                "role": role.title, "profiles": len(profiles),
+                "retained": len(evaluations), "requirements": len(requirements),
+                "evaluation_seconds": evaluation_seconds,
+                "retrieval_seconds": retrieval_seconds,
+                "persistence_seconds": round(perf_counter() - persist_started, 3),
+            }
+            performance.append(row)
+            logger.info(
+                "Matching stage timing: role=%s evaluate=%.3fs retrieval=%.3fs persist=%.3fs",
+                role.id, evaluation_seconds, retrieval_seconds, row["persistence_seconds"],
+            )
+            self._save_diagnostic(analysis, "performance", {
+                "index_seconds": index_seconds,
+                "roles": list(performance),
+                "elapsed_seconds": round(perf_counter() - analysis_started, 3),
             })
             await self.session.commit()
 
@@ -1445,6 +1494,7 @@ class OpportunityService:
                 len(item[0].assignments),
                 -len(item[1].confirmed_gap_labels),
                 -len(item[3]) - len(item[1].unverified_labels),
+                sum(evidence_rank_score(a.candidate) for a in item[0].assignments),
                 item[0].score,
             ),
             reverse=True,
@@ -1574,12 +1624,8 @@ class OpportunityService:
             self.repo.add(team)
             await self.session.flush()
             for assignment in option.assignments:
-                candidate_match = await self.session.scalar(
-                    select(CandidateMatch).where(
-                        CandidateMatch.analysis_id == analysis.id,
-                        CandidateMatch.role_id == assignment.role_id,
-                        CandidateMatch.person_id == assignment.candidate.person.id,
-                    )
+                candidate_match = persisted_by_assignment.get(
+                    (assignment.role_id, assignment.candidate.person.id)
                 )
 
                 if candidate_match is None:

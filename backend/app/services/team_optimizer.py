@@ -93,6 +93,13 @@ def has_positive_role_evidence(candidate: CandidateEvaluation) -> bool:
     )
 
 
+def evidence_rank_score(candidate: CandidateEvaluation) -> float:
+    """Small bounded tie-break for comparable project evidence, not a compliance pass."""
+    return candidate.score + min(
+        3.0, getattr(candidate, "comparable_assignment_count", 0) * 0.5,
+    )
+
+
 def staffing_class(candidate: CandidateEvaluation) -> str:
     if not has_positive_role_evidence(candidate):
         return "unsupported"
@@ -250,7 +257,11 @@ class TeamOptimizer:
         for role_id, title, candidates in slots:
             beam = nlargest(
                 self.beam_width, expansions(beam, role_id, title, candidates),
-                key=lambda item: (item[2], len(item[0]), item[3]),
+                key=lambda item: (
+                    item[2], len(item[0]),
+                    sum(evidence_rank_score(a.candidate) for a in item[0]),
+                    item[3],
+                ),
             )
 
         # Exact cardinality witnesses protect against beam depth truncation.
@@ -265,7 +276,11 @@ class TeamOptimizer:
                 sum(not item.candidate.mandatory_unverified for item in witness),
                 sum(item.candidate.score for item in witness),
             ))
-        beam.sort(key=lambda item: (item[2], len(item[0]), item[3]), reverse=True)
+        beam.sort(key=lambda item: (
+            item[2], len(item[0]),
+            sum(evidence_rank_score(a.candidate) for a in item[0]),
+            item[3],
+        ), reverse=True)
         options: list[TeamOption] = []
         seen: set[tuple[tuple[str, str], ...]] = set()
         for assignments, _, verified, score in beam:

@@ -45,13 +45,13 @@ jobs:
       - name: Install backend with test tooling
         run: python -m pip install -e '.[dev]'
       - name: Ruff (RAG changes)
-        run: ruff check app/workers/embedding_backfill.py app/workers/ai_job_worker.py tests/unit/test_embedding_backfill.py tests/integration/test_rag_pgvector.py app/services/consultant_retrieval.py app/services/opportunities.py app/core/opportunity_config.py tests/unit/test_consultant_retrieval.py
+        run: ruff check app/services/evidence_reasoning.py tests/unit/test_evidence_reasoning.py app/workers/embedding_backfill.py app/workers/ai_job_worker.py tests/unit/test_embedding_backfill.py tests/integration/test_rag_pgvector.py app/services/consultant_retrieval.py app/services/opportunities.py app/core/opportunity_config.py tests/unit/test_consultant_retrieval.py
       - name: Apply PostgreSQL migrations
         run: python -m alembic upgrade head
       - name: Static typing (retrieval module)
         run: mypy --follow-imports=silent app/services/consultant_retrieval.py app/workers/embedding_backfill.py
       - name: Unit regressions
-        run: python -m pytest -q tests/unit/test_embedding_backfill.py tests/unit/test_consultant_retrieval.py tests/unit/test_consultant_embedding_provider.py tests/unit/test_opportunity_matching_stability.py tests/unit/test_opportunity_chunk_safety.py tests/integration/test_rag_pgvector.py
+        run: python -m pytest -q tests/unit/test_evidence_reasoning.py tests/unit/test_embedding_backfill.py tests/unit/test_consultant_retrieval.py tests/unit/test_consultant_embedding_provider.py tests/unit/test_opportunity_matching_stability.py tests/unit/test_opportunity_chunk_safety.py tests/integration/test_rag_pgvector.py
       - name: Full backend suite
         env:
           GEMINI_API_KEY: ci-mocked-provider-key

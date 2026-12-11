@@ -18,6 +18,7 @@ from app.core.opportunity_config import (
     get_opportunity_intelligence_settings,
 )
 from app.db.session import AsyncSessionLocal
+from app.services.ai_provider_health import classify_provider_failure
 from app.services.consultant_retrieval import ConsultantEvidenceRetriever
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,20 @@ def backfill_delay(interval: int, failures: int, max_cooldown: int) -> int:
         return interval
     multiplier = 1 << min(max(0, failures), 12)
     return min(max_cooldown, max(600, interval * multiplier))
+
+
+def failure_cooldown(
+    config: OpportunityIntelligenceSettings, failures: int, error: Exception,
+) -> tuple[str, int]:
+    disposition = classify_provider_failure(error)
+    base = backfill_delay(
+        config.rag_backfill_interval_seconds, failures,
+        config.rag_backfill_max_cooldown_seconds,
+    )
+    # Respect provider-advertised resets rather than repeatedly probing quota.
+    if disposition.cooldown_seconds is not None:
+        base = max(base, min(86400, int(disposition.cooldown_seconds + 1)))
+    return disposition.kind, base
 
 
 async def backfill_once(
@@ -95,6 +110,7 @@ async def run_embedding_backfill(stop: asyncio.Event, settings: Settings) -> Non
                 config.rag_backfill_batch_size, config.rag_backfill_interval_seconds)
     failures = 0
     while not stop.is_set():
+        delay = config.rag_backfill_interval_seconds
         try:
             count = await backfill_once(config, key)
             if count:
@@ -104,20 +120,18 @@ async def run_embedding_backfill(stop: asyncio.Event, settings: Settings) -> Non
             raise
         except Exception as exc:
             failures += 1
+            reason, delay = failure_cooldown(config, failures, exc)
             logger.warning(
-                "Embedding backfill paused: error_type=%s cooldown_seconds=%s",
-                type(exc).__name__, backfill_delay(
-                    config.rag_backfill_interval_seconds,
-                    failures, config.rag_backfill_max_cooldown_seconds,
-                ),
+                "Embedding backfill paused: error_type=%s provider_status=%s "
+                "reason=%s cooldown_seconds=%s",
+                type(exc).__name__,
+                getattr(exc, "status_code", getattr(exc, "code", "unknown")),
+                reason, delay,
             )
         try:
             await asyncio.wait_for(
                 stop.wait(),
-                timeout=backfill_delay(
-                    config.rag_backfill_interval_seconds, failures,
-                    config.rag_backfill_max_cooldown_seconds,
-                ),
+                timeout=delay,
             )
         except TimeoutError:
             pass
