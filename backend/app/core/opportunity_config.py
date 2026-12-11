@@ -56,6 +56,7 @@ class OpportunityIntelligenceSettings(BaseSettings):
     rag_shadow_limit: int = Field(default=100, ge=10, le=500)
     rag_embedding_batch_size: int = Field(default=8, ge=1, le=100)
     rag_embedding_max_batches_per_analysis: int = Field(default=2, ge=0, le=100)
+    rag_sync_interval_seconds: int = Field(default=300, ge=60, le=3600)
     rag_backfill_enabled: bool = True
     rag_backfill_allow_paid_provider: bool = False
     rag_backfill_batch_size: int = Field(default=32, ge=1, le=100)
