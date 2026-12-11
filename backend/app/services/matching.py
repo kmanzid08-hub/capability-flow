@@ -116,6 +116,7 @@ _GENERIC_DOMAIN = {
     "team", "leader", "lead", "consultant", "manager", "management",
     "professional", "general", "work", "working", "project", "projects", "experience",
     "years", "year", "minimum", "required", "relevant", "senior", "expert", "specialist",
+    "and", "the", "for", "with", "any", "related", "field", "fields",
 }
 
 
@@ -126,6 +127,8 @@ def requires_domain_evidence(requirement: RequirementLike) -> bool:
     ):
         return False
     targets = [requirement.normalized_value or "", *(requirement.values_json or [])]
+    if requirement.requirement_type == RequirementType.SKILL and not any(targets):
+        targets = [requirement.label]
     words = set(re.findall(r"\b[a-z]{3,}\b", normalize(" ".join(targets))))
     return bool(words - _GENERIC_DOMAIN)
 
