@@ -11,12 +11,14 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, cast
 
+import httpx
 from google import genai
 from google.genai import types
 from openai import AsyncOpenAI
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.opportunity_config import get_opportunity_intelligence_settings
 from app.services.matching import PersonProfile
 
 logger = logging.getLogger(__name__)
@@ -201,6 +203,21 @@ class ConsultantEvidenceRetriever:
             vectors = [
                 item.embedding for item in sorted(openai_response.data, key=lambda item: item.index)
             ]
+        elif provider == "self_hosted":
+            url = get_opportunity_intelligence_settings().rag_embedding_service_url
+            if not url:
+                raise ValueError("Missing self-hosted embedding service URL")
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                response = await client.post(
+                    url.rstrip("/") + "/embed",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": model, "input": texts, "task": task},
+                )
+                response.raise_for_status()
+                payload = response.json()
+            if payload.get("model") != model:
+                raise ValueError("Self-hosted embedding model mismatch")
+            vectors = payload["embeddings"]
         else:
             raise ValueError("Unsupported RAG embedding provider")
 
