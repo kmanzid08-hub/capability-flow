@@ -157,7 +157,7 @@ async def backfill_once(
                     batch_size=config.rag_backfill_batch_size,
                     max_batches=1,
                 ),
-                timeout=30,
+                timeout=150 if config.rag_embedding_provider == "self_hosted" else 30,
             )
         # The transaction-scoped lock is released by closing the lease session.
         return count
@@ -166,7 +166,7 @@ async def backfill_once(
 async def run_embedding_backfill(stop: asyncio.Event, settings: Settings) -> None:
     config = get_opportunity_intelligence_settings()
     key = config.rag_embedding_api_key
-    if not key:
+    if not key and config.rag_embedding_provider != "self_hosted":
         key = (
             settings.gemini_api_key if config.rag_embedding_provider == "gemini"
             else settings.openai_api_key
