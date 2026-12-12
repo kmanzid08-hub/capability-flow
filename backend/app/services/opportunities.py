@@ -1098,7 +1098,7 @@ class OpportunityService:
             "roles": rag_roles,
         }
         embedding_key = self.settings.rag_embedding_api_key
-        if not embedding_key:
+        if not embedding_key and self.settings.rag_embedding_provider != "self_hosted":
             embedding_key = (
                 get_settings().gemini_api_key
                 if self.settings.rag_embedding_provider == "gemini"
