@@ -1,30 +1,59 @@
-"""Authenticated CPU inference service; no evidence persistence."""
-import math
+"""Bounded, authenticated INT8 CPU inference without evidence persistence."""
 import os
 import secrets
+import threading
 from contextlib import asynccontextmanager
 
+import numpy as np
+import onnxruntime as ort
 from fastapi import FastAPI, Header, HTTPException
-from fastembed import TextEmbedding
-from fastembed.common.model_description import ModelSource, PoolingType
+from huggingface_hub import hf_hub_download
 from pydantic import BaseModel, Field
+from tokenizers import Tokenizer
 
 MODEL = "intfloat/multilingual-e5-small"
-MODEL_ID = MODEL + ":onnx-mean-normalized-v1"
+MODEL_ID = MODEL + ":onnx-int8-avx2-mean-v2"
 TOKEN = os.environ["EMBEDDING_SERVICE_TOKEN"]
+LOCK = threading.Lock()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if not any(m["model"] == MODEL for m in TextEmbedding.list_supported_models()):
-        TextEmbedding.add_custom_model(
-            model=MODEL, pooling=PoolingType.MEAN, normalization=True,
-            sources=ModelSource(hf=MODEL), dim=384,
-            model_file="onnx/model.onnx",
-        )
-    app.state.encoder = TextEmbedding(model_name=MODEL, threads=1)
+    tokenizer_path = hf_hub_download(MODEL, "tokenizer.json")
+    model_path = hf_hub_download(MODEL, "onnx/model_quantized.onnx")
+    tokenizer = Tokenizer.from_file(tokenizer_path)
+    tokenizer.enable_truncation(max_length=512)
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    app.state.tokenizer = tokenizer
+    app.state.session = ort.InferenceSession(
+        model_path, sess_options=options, providers=["CPUExecutionProvider"],
+    )
+    # Verify actual inference before accepting traffic.
+    encode(app, "query: audit")
     yield
 
 app = FastAPI(lifespan=lifespan)
+
+def encode(app: FastAPI, text: str) -> list[float]:
+    encoded = app.state.tokenizer.encode(text)
+    inputs = {
+        "input_ids": np.array([encoded.ids], dtype=np.int64),
+        "attention_mask": np.array([encoded.attention_mask], dtype=np.int64),
+        "token_type_ids": np.array([encoded.type_ids], dtype=np.int64),
+    }
+    session = app.state.session
+    outputs = session.run(None, {i.name: inputs[i.name] for i in session.get_inputs()})
+    hidden = outputs[0]
+    mask = inputs["attention_mask"][..., None]
+    vector = (hidden * mask).sum(axis=1)[0] / max(1, int(mask.sum()))
+    norm = float(np.linalg.norm(vector))
+    if vector.shape != (384,) or not np.isfinite(vector).all() or norm <= 0:
+        raise HTTPException(503, "Invalid embedding")
+    return (vector / norm).tolist() + [0.0] * 1152
 
 class Request(BaseModel):
     model: str
@@ -44,11 +73,6 @@ def embed(body: Request, authorization: str = Header(default="")):
     if any(not t.strip() or len(t) > 8000 for t in body.input):
         raise HTTPException(400, "Invalid input")
     prefix = "query: " if body.task == "RETRIEVAL_QUERY" else "passage: "
-    vectors = []
-    for row in app.state.encoder.embed([prefix + t for t in body.input], batch_size=8):
-        v = row.tolist()
-        if len(v) != 384 or not all(math.isfinite(x) for x in v) or not any(v):
-            raise HTTPException(503, "Invalid embedding")
-        # Zero padding preserves cosine similarity in the existing vector(1536) schema.
-        vectors.append(v + [0.0] * 1152)
+    with LOCK:
+        vectors = [encode(app, prefix + t) for t in body.input]
     return {"model": MODEL_ID, "embeddings": vectors}
