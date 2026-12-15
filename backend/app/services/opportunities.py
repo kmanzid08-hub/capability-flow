@@ -53,6 +53,7 @@ from app.services.analysis_checkpoints import (
 )
 from app.services.consultant_retrieval import (
     ConsultantEvidenceRetriever,
+    fuse_rankings,
     shortlist_metrics,
     summarize_shadow_recall,
 )
@@ -60,7 +61,7 @@ from app.services.explicit_staffing import reconcile_explicit_staffing
 from app.services.matching import CandidateEvaluation, MatchingEngine, PersonProfile
 from app.services.opportunity_metadata import suggest_metadata
 from app.services.opportunity_source_storage import OpportunitySourceStorage
-from app.services.requirement_deduplication import reconcile_duplicate_requirements
+from app.services.requirement_deduplication import linked_proof_groups, reconcile_duplicate_requirements
 from app.services.requirement_extraction import (
     GeminiRequirementExtractor,
     RequirementExtractionError,
@@ -751,6 +752,13 @@ class OpportunityService:
         # A previous failed analysis can contain fully verified chunks of this
         # exact tender. Never mix results from a changed document or chunk size.
         previous = await self.repo.latest_analysis(opportunity_id)
+        if (
+            previous is not None and resume_job_id is not None
+            and previous.status in {AnalysisStatus.COMPLETE, AnalysisStatus.NEEDS_REVIEW}
+            and previous.source_snapshot == source_text
+            and (previous.extracted_metadata or {}).get("_resume_job_id") == str(resume_job_id)
+        ):
+            return previous
         version = await self.repo.next_analysis_version(opportunity_id)
         analysis = OpportunityAnalysis(
             organization_id=self.organization_id,
@@ -774,7 +782,9 @@ class OpportunityService:
             extraction_started = perf_counter()
             reused_extraction = completed_extraction(previous, source_text, resume_job_id)
             retry_checkpoint = checkpoint_data(previous) if reused_extraction is not None else {}
-            reused_model = previous.model_name if reused_extraction is not None and previous else None
+            reused_model = (
+                previous.model_name if reused_extraction is not None and previous else None
+            )
             if reused_extraction is not None:
                 logger.info("Resuming durable extraction: opportunity=%s job=%s",
                             opportunity_id, resume_job_id)
@@ -1252,6 +1262,7 @@ class OpportunityService:
             await self.session.commit()
 
             evaluation_started = perf_counter()
+            proof_groups = linked_proof_groups(requirements, analysis.source_snapshot or "")
             restored = (
                 await restore_role(
                     self.session, self.organization_id, opportunity.id,
@@ -1270,7 +1281,7 @@ class OpportunityService:
             for offset in range(0, len(profiles) if restored is None else 0, 16):
                 evaluations.extend(await run_in_threadpool(
                     self.matching.evaluate_batch,
-                    profiles[offset:offset + 16], requirements, role.title,
+                    profiles[offset:offset + 16], requirements, role.title, proof_groups,
                 ))
                 if len(evaluations) >= prune_threshold:
                     _retain_top_candidate_evaluations(evaluations, candidate_limit)
@@ -1279,6 +1290,7 @@ class OpportunityService:
             role_candidate_counts.append({
                 "role": role.title,
                 "quantity": role.quantity,
+                "linked_proof_groups": len(set(proof_groups.values())),
                 **{
                     state: sum(staffing_class(e) == state for e in evaluations)
                     for state in ("qualified", "verification", "partial", "unsupported")
@@ -1384,6 +1396,31 @@ class OpportunityService:
                                 "hybrid": [str(hit.person_id) for hit in hits[:50]],
                                 "semantic": [str(hit.person_id) for hit in semantic_hits[:50]],
                             },
+                            "weight_trials": [
+                                {
+                                    "max_semantic_weight": weight,
+                                    "shortlists": shortlist_metrics(
+                                        baseline,
+                                        [hit.person_id for hit in lexical_hits],
+                                        [hit.person_id for hit in fuse_rankings(
+                                            lexical_hits, semantic_hits,
+                                            limit=self.settings.rag_shadow_limit,
+                                            embedded_fraction=fraction,
+                                            max_semantic_weight=weight,
+                                        )],
+                                        eligible=eligible_ids,
+                                        cutoffs=(10, 25),
+                                    ),
+                                    "ranking": [
+                                        str(hit.person_id) for hit in fuse_rankings(
+                                            lexical_hits, semantic_hits,
+                                            limit=50, embedded_fraction=fraction,
+                                            max_semantic_weight=weight,
+                                        )
+                                    ],
+                                }
+                                for weight in (0.0, 0.25, 0.5)
+                            ],
                             "shortlists": shortlist_metrics(
                                 baseline,
                                 [hit.person_id for hit in lexical_hits],
@@ -1502,6 +1539,7 @@ class OpportunityService:
                 "role": role.title, "profiles": len(profiles),
                 "retained": len(evaluations), "requirements": len(requirements),
                 "resumed": restored is not None,
+                "linked_proof_groups": len(set(proof_groups.values())),
                 "evaluation_seconds": evaluation_seconds,
                 "retrieval_seconds": retrieval_seconds,
                 "persistence_seconds": round(perf_counter() - persist_started, 3),
