@@ -777,6 +777,7 @@ export function OpportunityPage() {
                                   role_id: role.role_id,
                                   role: role.role,
                                   benchmark: role.benchmark,
+                                  weight_trials: role.weight_trials,
                                 })),
                               }, null, 2)], { type: "application/json" });
                               const url = URL.createObjectURL(blob);
@@ -800,6 +801,18 @@ export function OpportunityPage() {
                                 <p className="mt-1 text-xs text-slate-500">
                                   Coverage-weighted fusion · semantic-only retained {role.semantic_only_retained ?? "—"}/{role.baseline_top ?? "—"} · {(100 * (role.embedding_fraction ?? 0)).toFixed(1)}% evidence embedded
                                 </p>
+                              )}
+                              {!!role.weight_trials?.length && (
+                                <div className="mt-2 text-xs text-slate-500">
+                                  <p>Shadow weight trials (baseline agreement only)</p>
+                                  {role.weight_trials.map(trial => {
+                                    const at25 = trial.shortlists.find(item => item.limit === 25);
+                                    return <p key={trial.max_semantic_weight}>
+                                      Max semantic weight {Math.round(trial.max_semantic_weight * 100)}%:
+                                      {" "}{at25?.hybrid_retained ?? "—"}/{at25?.baseline ?? "—"} retained at 25.
+                                    </p>;
+                                  })}
+                                </div>
                               )}
                               {!!role.shortlists?.length && (
                                 <div className="mt-1 text-xs text-slate-500">
