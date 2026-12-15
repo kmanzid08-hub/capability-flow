@@ -471,7 +471,7 @@ def fuse_rankings(
     max_semantic_weight: float = 0.5,
 ) -> list[RetrievalHit]:
     """Coverage-aware reciprocal rank fusion. Keep lexical as the sparse prior."""
-    if not semantic:
+    if max_semantic_weight <= 0 or not semantic:
         return lexical[:limit]
     if not lexical:
         return semantic[:limit]
