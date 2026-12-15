@@ -45,7 +45,7 @@ _SHARED = re.compile(
 )
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=2048)
 def canonical_phrase(value: str) -> str:
     value = normalize_text(value)
     value = re.sub(r"\boperational expenditure\b", "operating expenditure", value)
@@ -130,7 +130,7 @@ def component_groups(
     return groups or [targets or [clean]]
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=1024)
 def _safe_clauses(text: str, require_action: bool = False) -> tuple[str, ...]:
     """Parse a field once even when it is evaluated against many requirements."""
     return tuple(
@@ -142,7 +142,7 @@ def _safe_clauses(text: str, require_action: bool = False) -> tuple[str, ...]:
     )
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=4096)
 def positive_clause(
     text: str | None, target: str, *, require_action: bool = False,
 ) -> tuple[float, str | None]:
@@ -202,7 +202,7 @@ def scoped_experience_targets(
     return primary, additional
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=1024)
 def _joined_context(texts: tuple[str | None, ...]) -> str:
     return canonical_phrase(" ".join(
         clause for value in texts if value for clause in _safe_clauses(value)
