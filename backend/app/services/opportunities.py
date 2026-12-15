@@ -1179,8 +1179,10 @@ class OpportunityService:
             try:
                 async with AsyncSessionLocal() as rag_session:
                     retriever = ConsultantEvidenceRetriever(rag_session, self.organization_id)
-                    refreshed = await retriever.refresh(profiles)
-                    await rag_session.commit()
+                    refreshed = 0
+                    for offset in range(0, len(profiles), 12):
+                        refreshed += await retriever.refresh(profiles[offset:offset + 12])
+                        await rag_session.commit()
                     rag_shadow_ready = True
                     rag_report["status"] = "lexical"
                     rag_report["independently_labeled"] = False
@@ -1594,7 +1596,7 @@ class OpportunityService:
 
         # Evaluate each person's collective requirements at most once, even
         # when the optimizer considers many overlapping team compositions.
-        constraint_cache: dict[tuple[uuid.UUID, uuid.UUID], MatchStatus] = {}
+        constraint_cache: dict[tuple[int, uuid.UUID], MatchStatus] = {}
         assessed_options: list[
             tuple[
                 TeamOption,
@@ -1959,12 +1961,12 @@ class OpportunityService:
         assignments: list[TeamAssignment],
         requirements: list[TeamRequirement],
         profiles_by_person: dict[uuid.UUID, PersonProfile],
-        *, constraint_cache: dict[tuple[uuid.UUID, uuid.UUID], MatchStatus] | None = None,
+        *, constraint_cache: dict[tuple[int, uuid.UUID], MatchStatus] | None = None,
     ) -> TeamConstraintAssessment:
         confirmed_gaps: list[str] = []
         unverified: list[str] = []
 
-        for requirement in requirements:
+        for requirement_index, requirement in enumerate(requirements):
             if requirement.importance != RequirementImportance.MANDATORY:
                 continue
 
@@ -1991,7 +1993,7 @@ class OpportunityService:
                     unverified_count += 1
                     continue
 
-                cache_key = (requirement.id, assignment.candidate.person.id)
+                cache_key = (requirement_index, assignment.candidate.person.id)
                 result_status = (
                     constraint_cache.get(cache_key) if constraint_cache is not None else None
                 )
