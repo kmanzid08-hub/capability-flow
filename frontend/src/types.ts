@@ -350,6 +350,7 @@ export type OpportunityAnalysis = {
         fusion?: string;
         embedding_fraction?: number;
         semantic_only_retained?: number;
+        weight_trials?: { max_semantic_weight: number; ranking: string[]; shortlists: { limit: number; baseline: number; hybrid_retained: number }[] }[];
         shortlists?: { limit: number; baseline: number; lexical_retained: number; hybrid_retained: number; eligible: number; lexical_eligible: number; hybrid_eligible: number }[];
       }[];
     };
