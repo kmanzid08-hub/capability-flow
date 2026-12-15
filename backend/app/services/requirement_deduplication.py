@@ -7,7 +7,10 @@ are kept, not guessed away.
 from __future__ import annotations
 
 import re
+import uuid
+from collections.abc import Sequence
 
+from app.models.opportunity import OpportunityRequirement
 from app.models.opportunity_enums import RequirementImportance, RequirementType
 from app.schemas.opportunity import ExtractedOpportunity, RequirementDraft, RoleDraft
 from app.services.requirement_normalization import (
@@ -175,3 +178,49 @@ def reconcile_duplicate_requirements(
                 team_seen[key] = len(team)
             team.append(req)
     return extracted.model_copy(update={"roles": roles, "team_requirements": team}), removed
+
+
+_PROOF_LINK = re.compile(r"\b(?:demonstrated|evidenced|supported|proven|substantiated) by\b")
+
+
+def linked_proof_groups(
+    requirements: Sequence[OpportunityRequirement], source: str,
+) -> dict[uuid.UUID, uuid.UUID]:
+    """Group only an explicit, unscored experience-and-proof clause for scoring.
+
+    Both requirements remain visible and independently mandatory where required.
+    Different excerpts, separately scored criteria, and ambiguous groups stay
+    independent. Never interpret a missing certificate as satisfied experience.
+    """
+    normalized = f" {source_key(source)} "
+    by_excerpt: dict[str, list[OpportunityRequirement]] = {}
+    for req in requirements:
+        quote = source_key(req.source_excerpt or "")
+        if (
+            len(quote) < 12 or f" {quote} " not in normalized
+            or not _PROOF_LINK.search(quote) or _SCORED.search(quote)
+            or _SCORED.search(req.label)
+            or req.importance == RequirementImportance.INFORMATIONAL
+        ):
+            continue
+        by_excerpt.setdefault(quote, []).append(req)
+    result = {}
+    for quote, group in by_excerpt.items():
+        if len(group) != 2:
+            continue
+        experience = next((r for r in group if r.requirement_type in {
+            RequirementType.EXPERIENCE, RequirementType.PROJECT_EXPERIENCE,
+        }), None)
+        document = next((r for r in group if r.requirement_type == RequirementType.DOCUMENT), None)
+        if (
+            experience is None or document is None
+            or experience.importance != document.importance
+            or not document.minimum_count
+            or len(_CERTIFICATE_WORD.findall(quote)) != 1
+            or not _CERTIFICATE_WORD.search(document.label)
+            or len(_PROOF_LINK.findall(quote)) != 1
+        ):
+            continue
+        result[experience.id] = experience.id
+        result[document.id] = experience.id
+    return result
