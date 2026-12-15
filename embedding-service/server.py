@@ -1,5 +1,6 @@
 """Bounded, authenticated INT8 CPU inference without evidence persistence."""
 import os
+import hashlib
 import secrets
 import threading
 from contextlib import asynccontextmanager
@@ -11,15 +12,21 @@ from huggingface_hub import hf_hub_download
 from pydantic import BaseModel, Field
 from tokenizers import Tokenizer
 
-MODEL = "intfloat/multilingual-e5-small"
-MODEL_ID = MODEL + ":onnx-int8-avx2-mean-v2"
-TOKEN = os.environ["EMBEDDING_SERVICE_TOKEN"]
+MODEL = "Xenova/multilingual-e5-small"
+REVISION = "761b726dd34fb83930e26aab4e9ac3899aa1fa78"
+MODEL_ID = MODEL + ":onnx-int8-mean-v3"
+TOKEN = os.environ.get("RAG_SHARED_TOKEN") or os.environ["EMBEDDING_SERVICE_TOKEN"]
 LOCK = threading.Lock()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    tokenizer_path = hf_hub_download(MODEL, "tokenizer.json")
-    model_path = hf_hub_download(MODEL, "onnx/model_quantized.onnx")
+    tokenizer_path = hf_hub_download(MODEL, "tokenizer.json", revision=REVISION)
+    model_path = hf_hub_download(MODEL, "onnx/model_quantized.onnx", revision=REVISION)
+    with open(model_path, "rb") as artifact:
+        if hashlib.file_digest(artifact, "sha256").hexdigest() != (
+            "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
+        ):
+            raise RuntimeError("Unexpected quantized model checksum")
     tokenizer = Tokenizer.from_file(tokenizer_path)
     tokenizer.enable_truncation(max_length=512)
     options = ort.SessionOptions()
@@ -33,7 +40,11 @@ async def lifespan(app: FastAPI):
         model_path, sess_options=options, providers=["CPUExecutionProvider"],
     )
     # Verify actual inference before accepting traffic.
-    encode(app, "query: audit")
+    query = np.array(encode(app, "query: financial audit"))
+    relevant = np.array(encode(app, "passage: audit financier et comptabilite"))
+    unrelated = np.array(encode(app, "passage: tropical fruit gardening"))
+    if float(query @ relevant) <= float(query @ unrelated):
+        raise RuntimeError("Multilingual retrieval smoke test failed")
     yield
 
 app = FastAPI(lifespan=lifespan)
