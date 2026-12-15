@@ -720,11 +720,11 @@ export function OpportunityPage() {
                     const timing = analysis.analysis_diagnostics.performance;
                     return (
                       <details className="mt-4 rounded-xl border border-slate-200 p-4 text-sm">
-                        <summary className="cursor-pointer font-medium">Analysis timing · {timing.elapsed_seconds.toFixed(1)}s</summary>
-                        <p className="mt-2 text-xs text-slate-500">Index refresh: {timing.index_seconds.toFixed(1)}s. Timings exclude extraction and final team optimisation.</p>
+                        <summary className="cursor-pointer font-medium">{timing.total_elapsed_seconds != null ? "Total analysis time" : "Matching time"} · {(timing.total_elapsed_seconds ?? timing.elapsed_seconds).toFixed(1)}s</summary>
+                        <p className="mt-2 text-xs text-slate-500">Index refresh: {timing.index_seconds.toFixed(1)}s. {timing.total_elapsed_seconds != null ? `Includes queue time, extraction, retries and final team optimisation. Attempts: ${timing.attempts ?? 1}. Final extraction: ${(timing.extraction_seconds ?? 0).toFixed(1)}s${timing.extraction_reused ? " (reused)" : ""}.` : "Matching timings exclude extraction and final team optimisation."}</p>
                         {timing.roles.map((item, i) => (
                           <p key={i} className="mt-2 text-xs text-slate-600">
-                            {item.role}: evaluation {item.evaluation_seconds.toFixed(1)}s · retrieval {item.retrieval_seconds.toFixed(1)}s · database {item.persistence_seconds.toFixed(1)}s
+                            {item.role}{item.resumed ? " (resumed)" : ""}: evaluation {item.evaluation_seconds.toFixed(1)}s · retrieval {item.retrieval_seconds.toFixed(1)}s · database {item.persistence_seconds.toFixed(1)}s
                           </p>
                         ))}
                       </details>
