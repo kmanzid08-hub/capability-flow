@@ -153,12 +153,12 @@ class TextEvidence:
     end_date: str | None = None
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=2048)
 def normalize_text(value: str | None) -> str:
     return " ".join((value or "").lower().replace("-", " ").replace("_", " ").split())
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=2048)
 def _token_stem(token: str) -> str:
     token = token.strip().lower()
     canonical_prefixes = {
@@ -185,7 +185,7 @@ def _token_stem(token: str) -> str:
     return token
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=1024)
 def meaningful_tokens(value: str | None) -> frozenset[str]:
     return frozenset(
         _token_stem(token)
@@ -194,7 +194,7 @@ def meaningful_tokens(value: str | None) -> frozenset[str]:
     )
 
 
-@lru_cache(maxsize=4096)
+@lru_cache(maxsize=1024)
 def _concept_group(value: str) -> int | None:
     normalized = normalize_text(value)
     for index, aliases in enumerate(_CONCEPT_GROUPS):
@@ -203,7 +203,7 @@ def _concept_group(value: str) -> int | None:
     return None
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=4096)
 def semantic_strength(haystack: str | None, needle: str | None) -> float:
     """Conservative, directional semantic similarity for qualification evidence.
 

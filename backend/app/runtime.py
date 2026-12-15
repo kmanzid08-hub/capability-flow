@@ -34,8 +34,14 @@ def main() -> int:
     settings = get_settings()
     port = os.environ.get("PORT", "10000")
 
+    # An explicitly selected embedded worker shares imported modules and caches
+    # with the API on 512 MiB instances. Never start both worker modes.
+    embedded = os.getenv("AI_JOB_WORKER_EMBEDDED", "false").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    web_env = {**os.environ, "AI_JOB_WORKER_EMBEDDED": "true" if embedded else "false"}
     worker: subprocess.Popen[bytes] | None = None
-    if settings.ai_job_worker_enabled:
+    if settings.ai_job_worker_enabled and not embedded:
         worker = _start_worker()
 
     web = subprocess.Popen(
@@ -48,7 +54,8 @@ def main() -> int:
             "0.0.0.0",
             "--port",
             port,
-        ]
+        ],
+        env=web_env,
     )
 
     stopping = False
@@ -94,6 +101,7 @@ def main() -> int:
             if (
                 worker is None
                 and settings.ai_job_worker_enabled
+                and not embedded
                 and not stopping
                 and time.monotonic() >= next_worker_restart_at
             ):

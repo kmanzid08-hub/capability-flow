@@ -15,7 +15,7 @@ import httpx
 from google import genai
 from google.genai import types
 from openai import AsyncOpenAI
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.opportunity_config import get_opportunity_intelligence_settings
@@ -103,14 +103,15 @@ class ConsultantEvidenceRetriever:
         """Sync changed evidence with bounded batches; never delete omitted profiles."""
         if not profiles:
             return 0
+        selected = {profile.person.id for profile in profiles}
         existing_result = await self.session.execute(
             text(
                 "SELECT person_id, evidence_type, evidence_id, content_hash "
-                "FROM consultant_evidence_index WHERE organization_id=:org"
-            ),
-            {"org": self.organization_id},
+                "FROM consultant_evidence_index WHERE organization_id=:org "
+                "AND person_id IN :people"
+            ).bindparams(bindparam("people", expanding=True)),
+            {"org": self.organization_id, "people": list(selected)},
         )
-        selected = {profile.person.id for profile in profiles}
         existing = {
             (row.person_id, row.evidence_type, row.evidence_id): row.content_hash
             for row in existing_result if row.person_id in selected
@@ -467,13 +468,16 @@ def fuse_rankings(
     *,
     limit: int,
     embedded_fraction: float,
+    max_semantic_weight: float = 0.5,
 ) -> list[RetrievalHit]:
     """Coverage-aware reciprocal rank fusion. Keep lexical as the sparse prior."""
-    if not semantic:
+    if max_semantic_weight <= 0 or not semantic:
         return lexical[:limit]
     if not lexical:
         return semantic[:limit]
-    semantic_weight = min(0.5, max(0.0, embedded_fraction) * 0.5)
+    semantic_weight = min(1.0, max(0.0, embedded_fraction)) * min(
+        0.5, max(0.0, max_semantic_weight),
+    )
     if semantic_weight == 0:
         return lexical[:limit]
     scores: dict[uuid.UUID, float] = {}

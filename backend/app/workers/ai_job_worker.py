@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import os
 import socket
@@ -14,6 +15,7 @@ from app.db.session import AsyncSessionLocal
 from app.models.ai_job import AIJob, AIJobStatus, AIJobType
 from app.services.ai_jobs import AIJobQueueService
 from app.services.analysis_control import register_analysis_task, unregister_analysis_task
+from app.services.evidence_change_signal import signal_evidence_sync
 from app.services.opportunities import OpportunityService
 from app.services.profile_ai import ProfileAIService
 from app.workers.embedding_backfill import run_embedding_backfill, run_evidence_sync
@@ -34,6 +36,7 @@ class AIJobWorker:
         identity = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self.worker_id = identity
         self._stop = asyncio.Event()
+        self._embedding_wakeup = asyncio.Event()
         self._slots: list[asyncio.Task[None]] = []
         self._running_jobs: dict[uuid.UUID, asyncio.Task[dict[str, object]]] = {}
 
@@ -50,11 +53,12 @@ class AIJobWorker:
         opportunity_config = get_opportunity_intelligence_settings()
         if opportunity_config.rag_shadow_enabled:
             self._slots.append(asyncio.create_task(
-                run_evidence_sync(self._stop), name="consultant-evidence-sync",
+                run_evidence_sync(self._stop, self._embedding_wakeup),
+                name="consultant-evidence-sync",
             ))
         if opportunity_config.independent_backfill_enabled:
             self._slots.append(asyncio.create_task(
-                run_embedding_backfill(self._stop, self.settings),
+                run_embedding_backfill(self._stop, self.settings, self._embedding_wakeup),
                 name="consultant-embedding-backfill",
             ))
         logger.info(
@@ -139,6 +143,9 @@ class AIJobWorker:
             finally:
                 if execution.done():
                     self._running_jobs.pop(job.id, None)
+                    signal_evidence_sync()
+                    # Reclaim cyclic result graphs promptly between jobs.
+                    await asyncio.to_thread(gc.collect)
 
     async def _claim_next(self) -> AIJob | None:
         async with AsyncSessionLocal() as session:
@@ -249,6 +256,9 @@ class AIJobWorker:
                 ).analyze(
                     job.entity_id,
                     resume_interrupted=True,
+                    resume_job_id=job.id,
+                    job_queued_at=job.created_at,
+                    job_attempt=job.attempt_count,
                     reuse_analysis_version=(
                         reuse_version if isinstance(reuse_version, int) else None
                     ),

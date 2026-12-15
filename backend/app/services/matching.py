@@ -150,15 +150,16 @@ class MatchingEngine:
         self.session = session
         self.organization_id = organization_id
 
-    async def load_profiles(self) -> list[PersonProfile]:
-        people = list(
-            await self.session.scalars(
-                select(Person).where(
-                    Person.organization_id == self.organization_id,
-                    Person.profile_status != ProfileStatus.ARCHIVED,
-                )
-            )
+    async def load_profiles(
+        self, person_ids: Sequence[uuid.UUID] | None = None,
+    ) -> list[PersonProfile]:
+        query = select(Person).where(
+            Person.organization_id == self.organization_id,
+            Person.profile_status != ProfileStatus.ARCHIVED,
         )
+        if person_ids is not None:
+            query = query.where(Person.id.in_(person_ids))
+        people = list(await self.session.scalars(query.order_by(Person.id)))
         if not people:
             return []
         person_ids = [person.id for person in people]
@@ -228,14 +229,18 @@ class MatchingEngine:
         profiles: Sequence[PersonProfile],
         requirements: Sequence[RequirementLike],
         role_title: str | None = None,
+        proof_groups: dict[uuid.UUID, uuid.UUID] | None = None,
     ) -> list[CandidateEvaluation]:
-        return [self.evaluate(profile, requirements, role_title) for profile in profiles]
+        return [
+            self.evaluate(profile, requirements, role_title, proof_groups) for profile in profiles
+        ]
 
     def evaluate(
         self,
         profile: PersonProfile,
         requirements: Sequence[RequirementLike],
         role_title: str | None = None,
+        proof_groups: dict[uuid.UUID, uuid.UUID] | None = None,
     ) -> CandidateEvaluation:
         results = {req.id: self.evaluate_requirement(profile, req) for req in requirements}
         weighted_total = 0.0
@@ -247,37 +252,43 @@ class MatchingEngine:
         mandatory_failed = False
         mandatory_unverified = False
 
+        # Group one source-anchored qualification and its required proof for
+        # weighting only. Every mandatory condition still has its own hard gate.
+        scoring: dict[uuid.UUID, list[RequirementLike]] = defaultdict(list)
         for req in requirements:
-            result = results[req.id]
-            if req.importance == RequirementImportance.INFORMATIONAL:
-                continue
+            if req.importance != RequirementImportance.INFORMATIONAL:
+                scoring[(proof_groups or {}).get(req.id, req.id)].append(req)
 
-            # Preserve source weighting while ensuring mandatory requirements remain dominant.
+        for group in scoring.values():
+            importance = group[0].importance
             importance_multiplier = (
-                1.35 if req.importance == RequirementImportance.MANDATORY else 1.0
+                1.35 if importance == RequirementImportance.MANDATORY else 1.0
             )
-            weight = max(req.weight, 0.01) * importance_multiplier
+            weight = max(max(req.weight, 0.01) for req in group) * importance_multiplier
+            group_results = [results[req.id] for req in group]
+            score = min(result.score for result in group_results)
             weighted_total += weight
-            weighted_score += weight * result.score
+            weighted_score += weight * score
 
-            if req.importance == RequirementImportance.MANDATORY:
+            if importance == RequirementImportance.MANDATORY:
                 mandatory_total += 1
-                if result.status == MatchStatus.MATCHED:
-                    mandatory_credit += 1.0
-                elif result.status == MatchStatus.PARTIAL:
-                    # Partial credit improves ranking between genuinely close candidates, but a
-                    # partial mandatory item never becomes a full pass merely because its score
-                    # happens to be high.
-                    mandatory_credit += min(result.score, 0.85)
-                    mandatory_failed = True
-                elif result.status == MatchStatus.UNVERIFIED:
-                    mandatory_credit += min(result.score, 0.7)
-                    mandatory_unverified = True
-                else:
-                    mandatory_failed = True
-            elif req.importance == RequirementImportance.PREFERRED:
+                credits = []
+                for result in group_results:
+                    if result.status == MatchStatus.MATCHED:
+                        credits.append(1.0)
+                    elif result.status == MatchStatus.PARTIAL:
+                        credits.append(min(result.score, 0.85))
+                        mandatory_failed = True
+                    elif result.status == MatchStatus.UNVERIFIED:
+                        credits.append(min(result.score, 0.7))
+                        mandatory_unverified = True
+                    else:
+                        credits.append(0.0)
+                        mandatory_failed = True
+                mandatory_credit += min(credits)
+            elif importance == RequirementImportance.PREFERRED:
                 preferred_total += 1
-                preferred_credit += result.score
+                preferred_credit += score
 
         base_score = 100.0 * (weighted_score / weighted_total) if weighted_total else 0.0
         mandatory_rate = mandatory_credit / mandatory_total if mandatory_total else 1.0

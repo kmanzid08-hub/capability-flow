@@ -720,11 +720,11 @@ export function OpportunityPage() {
                     const timing = analysis.analysis_diagnostics.performance;
                     return (
                       <details className="mt-4 rounded-xl border border-slate-200 p-4 text-sm">
-                        <summary className="cursor-pointer font-medium">Analysis timing · {timing.elapsed_seconds.toFixed(1)}s</summary>
-                        <p className="mt-2 text-xs text-slate-500">Index refresh: {timing.index_seconds.toFixed(1)}s. Timings exclude extraction and final team optimisation.</p>
+                        <summary className="cursor-pointer font-medium">{timing.total_elapsed_seconds != null ? "Total analysis time" : "Matching time"} · {(timing.total_elapsed_seconds ?? timing.elapsed_seconds).toFixed(1)}s</summary>
+                        <p className="mt-2 text-xs text-slate-500">Index refresh: {timing.index_seconds.toFixed(1)}s. {timing.total_elapsed_seconds != null ? `Includes queue time, extraction, retries and final team optimisation. Attempts: ${timing.attempts ?? 1}. Final extraction: ${(timing.extraction_seconds ?? 0).toFixed(1)}s${timing.extraction_reused ? " (reused)" : ""}.` : "Matching timings exclude extraction and final team optimisation."}</p>
                         {timing.roles.map((item, i) => (
                           <p key={i} className="mt-2 text-xs text-slate-600">
-                            {item.role}: evaluation {item.evaluation_seconds.toFixed(1)}s · retrieval {item.retrieval_seconds.toFixed(1)}s · database {item.persistence_seconds.toFixed(1)}s
+                            {item.role}{item.resumed ? " (resumed)" : ""}: evaluation {item.evaluation_seconds.toFixed(1)}s · retrieval {item.retrieval_seconds.toFixed(1)}s · database {item.persistence_seconds.toFixed(1)}s
                           </p>
                         ))}
                       </details>
@@ -777,6 +777,7 @@ export function OpportunityPage() {
                                   role_id: role.role_id,
                                   role: role.role,
                                   benchmark: role.benchmark,
+                                  weight_trials: role.weight_trials,
                                 })),
                               }, null, 2)], { type: "application/json" });
                               const url = URL.createObjectURL(blob);
@@ -800,6 +801,18 @@ export function OpportunityPage() {
                                 <p className="mt-1 text-xs text-slate-500">
                                   Coverage-weighted fusion · semantic-only retained {role.semantic_only_retained ?? "—"}/{role.baseline_top ?? "—"} · {(100 * (role.embedding_fraction ?? 0)).toFixed(1)}% evidence embedded
                                 </p>
+                              )}
+                              {!!role.weight_trials?.length && (
+                                <div className="mt-2 text-xs text-slate-500">
+                                  <p>Shadow weight trials (baseline agreement only)</p>
+                                  {role.weight_trials.map(trial => {
+                                    const at25 = trial.shortlists.find(item => item.limit === 25);
+                                    return <p key={trial.max_semantic_weight}>
+                                      Max semantic weight {Math.round(trial.max_semantic_weight * 100)}%:
+                                      {" "}{at25?.hybrid_retained ?? "—"}/{at25?.baseline ?? "—"} retained at 25.
+                                    </p>;
+                                  })}
+                                </div>
                               )}
                               {!!role.shortlists?.length && (
                                 <div className="mt-1 text-xs text-slate-500">

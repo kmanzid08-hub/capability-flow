@@ -310,12 +310,18 @@ export type OpportunityAnalysis = {
     performance?: {
       index_seconds: number;
       elapsed_seconds: number;
+      total_elapsed_seconds?: number;
+      extraction_seconds?: number;
+      attempts?: number;
+      extraction_reused?: boolean;
       roles: {
         role: string;
         profiles: number;
         retained: number;
         requirements: number;
         evaluation_seconds: number;
+        resumed?: boolean;
+        linked_proof_groups?: number;
         retrieval_seconds: number;
         persistence_seconds: number;
       }[];
@@ -344,6 +350,7 @@ export type OpportunityAnalysis = {
         fusion?: string;
         embedding_fraction?: number;
         semantic_only_retained?: number;
+        weight_trials?: { max_semantic_weight: number; ranking: string[]; shortlists: { limit: number; baseline: number; hybrid_retained: number }[] }[];
         shortlists?: { limit: number; baseline: number; lexical_retained: number; hybrid_retained: number; eligible: number; lexical_eligible: number; hybrid_eligible: number }[];
       }[];
     };
