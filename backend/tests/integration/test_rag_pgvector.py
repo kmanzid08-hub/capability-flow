@@ -139,6 +139,37 @@ async def test_tenant_isolation_person_level_retrieval_and_vector_similarity(
                 session, org_two,
             ).recycle_embeddings("gemini:fair-test") == 0
 
+            # Regression: production uses a revision-pinned identifier longer than
+            # the original VARCHAR(100). Persist it exactly, never truncate or
+            # recycle vectors from a different model.
+            pinned_model = (
+                "minishlab/blink-multilingual-64M-int8@"
+                "6221f95907a4522e78e9e7663ec65bf86edcffa7:model2vec-0.13.0-v1"
+            )
+            model_id = f"self_hosted:{pinned_model}"
+            assert len(model_id) > 100
+            assert await retriever.recycle_embeddings(model_id) == 0
+            assert await retriever.embed_missing(
+                api_key="mock", provider="self_hosted", model=pinned_model,
+                batch_size=2, max_batches=1,
+            ) == 2
+            assert (await retriever.coverage(model_id))["embedded_records"] == 2
+            assert (await retriever.coverage("gemini:fair-test"))["embedded_records"] == 7
+            await session.rollback()
+            assert await retriever.embed_missing(
+                api_key="mock", provider="self_hosted", model=pinned_model,
+                batch_size=2, max_batches=1,
+            ) == 2
+            assert await retriever.recycle_embeddings(model_id) == 5
+            assert (await retriever.coverage(model_id))["embedded_records"] == 9
+            assert (await retriever.coverage("gemini:fair-test"))["embedded_records"] == 0
+            stored_model = await session.scalar(text(
+                "SELECT embedding_model FROM consultant_evidence_index "
+                "WHERE organization_id=:org AND embedding_model=:model LIMIT 1"
+            ), {"org": org_one, "model": model_id})
+            assert stored_model == model_id
+            await session.rollback()
+
             # An active profile that has never had an opportunity analysis
             # must be discovered by independent synchronization.
             await session.execute(text(
