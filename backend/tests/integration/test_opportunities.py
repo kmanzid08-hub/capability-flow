@@ -1,16 +1,20 @@
+from datetime import UTC, datetime
 from io import BytesIO
 from unittest.mock import AsyncMock, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from docx import Document
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ai_job import AIJob
 from app.models.opportunity import OpportunityAnalysis
+from app.models.opportunity_enums import AnalysisStatus
 from app.schemas.opportunity import ExtractedOpportunity
+from app.services.opportunities import OpportunityService
 
 
 async def register(client: AsyncClient, suffix: str) -> dict[str, str]:
@@ -647,3 +651,104 @@ async def test_credible_staffing_api_reports_vacancy_and_source_anchored_complia
     assert matches.status_code == 200
     assert matches.json()[0]["staffing_status"] == "unsupported"
     assert matches.json()[0]["mandatory_findings"][0]["label"] == "Bachelor's in Law"
+
+
+async def test_retry_resumes_extraction_and_completed_role(
+    client: AsyncClient, session: AsyncSession,
+) -> None:
+    registration = await register(client, "durable-role-resume")
+    await create_person_with_capabilities(client, registration)
+    response = await client.post(
+        "/api/v1/opportunities", headers=headers(registration),
+        json={"title": "Data engineering assignment"},
+    )
+    assert response.status_code == 201
+    opportunity_id = UUID(response.json()["id"])
+    source = (
+        "Senior Data Engineer must have Python. "
+        "Database Specialist must have PostgreSQL."
+    )
+    response = await client.post(
+        f"/api/v1/opportunities/{opportunity_id}/sources/text",
+        headers=headers(registration), json={"text": source},
+    )
+    assert response.status_code == 201
+    extracted = ExtractedOpportunity.model_validate({
+        "summary": "Two consultants",
+        "roles": [
+            {
+                "title": "Senior Data Engineer",
+                "requirements": [{
+                    "requirement_type": "skill", "label": "Python",
+                    "normalized_value": "Python", "importance": "mandatory",
+                    "source_excerpt": "Senior Data Engineer must have Python.",
+                }],
+            },
+            {
+                "title": "Database Specialist",
+                "requirements": [{
+                    "requirement_type": "skill", "label": "PostgreSQL",
+                    "normalized_value": "PostgreSQL", "importance": "mandatory",
+                    "source_excerpt": "Database Specialist must have PostgreSQL.",
+                }],
+            },
+        ],
+    })
+    org = UUID(registration["organization_id"])
+    user = UUID(registration["user_id"])
+    job = uuid4()
+    queued_at = datetime.now(UTC)
+    service = OpportunityService(session, org, user)
+    evaluate = service.matching.evaluate_batch
+    calls = []
+
+    def interrupt_after_one(*args, **kwargs):
+        calls.append(args[2])
+        if len(calls) == 2:
+            raise RuntimeError("simulated restart during second role")
+        return evaluate(*args, **kwargs)
+
+    with (
+        patch(
+            "app.services.opportunities.GeminiRequirementExtractor.extract",
+            new=AsyncMock(return_value=extracted),
+        ) as extraction,
+        patch.object(service.matching, "evaluate_batch", side_effect=interrupt_after_one),
+        pytest.raises(RuntimeError, match="simulated restart"),
+    ):
+        await service.analyze(
+            opportunity_id, resume_job_id=job, job_queued_at=queued_at,
+        )
+    assert extraction.await_count == 1
+    assert len(calls) == 2
+    prior = await service.repo.latest_analysis(opportunity_id)
+    assert prior is not None and prior.status == AnalysisStatus.FAILED
+    assert prior.extracted_metadata["_matching_checkpoint"]["roles"]
+
+    retry = OpportunityService(session, org, user)
+    with (
+        patch(
+            "app.services.opportunities.GeminiRequirementExtractor.extract",
+            new=AsyncMock(side_effect=AssertionError("extraction repeated")),
+        ) as extractor,
+        patch.object(
+            retry.matching, "evaluate_batch", wraps=retry.matching.evaluate_batch,
+        ) as evaluation,
+    ):
+        result = await retry.analyze(
+            opportunity_id, resume_interrupted=True, resume_job_id=job,
+            job_queued_at=queued_at, job_attempt=2,
+        )
+    assert extractor.await_count == 0
+    assert evaluation.call_count == 1
+    assert result.status in {AnalysisStatus.COMPLETE, AnalysisStatus.NEEDS_REVIEW}
+    diagnostics = result.analysis_diagnostics["performance"]
+    assert diagnostics["attempts"] == 2
+    assert diagnostics["extraction_reused"] is True
+    assert sum(role["resumed"] for role in diagnostics["roles"]) == 1
+    # A lease interruption after the final commit must not create a third version.
+    same = await retry.analyze(
+        opportunity_id, resume_interrupted=True, resume_job_id=job,
+        job_queued_at=queued_at, job_attempt=3,
+    )
+    assert same.id == result.id
