@@ -150,15 +150,16 @@ class MatchingEngine:
         self.session = session
         self.organization_id = organization_id
 
-    async def load_profiles(self) -> list[PersonProfile]:
-        people = list(
-            await self.session.scalars(
-                select(Person).where(
-                    Person.organization_id == self.organization_id,
-                    Person.profile_status != ProfileStatus.ARCHIVED,
-                )
-            )
+    async def load_profiles(
+        self, person_ids: Sequence[uuid.UUID] | None = None,
+    ) -> list[PersonProfile]:
+        query = select(Person).where(
+            Person.organization_id == self.organization_id,
+            Person.profile_status != ProfileStatus.ARCHIVED,
         )
+        if person_ids is not None:
+            query = query.where(Person.id.in_(person_ids))
+        people = list(await self.session.scalars(query.order_by(Person.id)))
         if not people:
             return []
         person_ids = [person.id for person in people]
