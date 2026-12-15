@@ -21,6 +21,7 @@ from app.core.opportunity_config import (
 from app.db.session import AsyncSessionLocal
 from app.services.ai_provider_health import classify_provider_failure
 from app.services.consultant_retrieval import ConsultantEvidenceRetriever
+from app.services.evidence_change_signal import register_sync_wakeup, unregister_sync_wakeup
 from app.services.matching import MatchingEngine
 
 logger = logging.getLogger(__name__)
@@ -83,12 +84,24 @@ async def synchronize_evidence_once(config: OpportunityIntelligenceSettings) -> 
             if await foreground_busy(lease):
                 break
             org_id = uuid.UUID(str(org))
-            async with AsyncSessionLocal() as session:
-                profiles = await MatchingEngine(session, org_id).load_profiles()
-                retriever = ConsultantEvidenceRetriever(session, org_id)
-                changed += await retriever.refresh(profiles)
-                await session.commit()
-                reused += await retriever.recycle_embeddings(model, limit=500)
+            person_ids = list(await lease.scalars(text(
+                "SELECT id FROM people WHERE organization_id=:org "
+                "AND profile_status != 'ARCHIVED' ORDER BY id"
+            ), {"org": org_id}))
+            for offset in range(0, len(person_ids), 12):
+                if await foreground_busy(lease):
+                    break
+                async with AsyncSessionLocal() as session:
+                    batch_ids = [uuid.UUID(str(pid)) for pid in person_ids[offset:offset + 12]]
+                    profiles = await MatchingEngine(session, org_id).load_profiles(batch_ids)
+                    retriever = ConsultantEvidenceRetriever(session, org_id)
+                    changed += await retriever.refresh(profiles)
+                    await session.commit()
+            if not await foreground_busy(lease):
+                async with AsyncSessionLocal() as session:
+                    reused += await ConsultantEvidenceRetriever(
+                        session, org_id,
+                    ).recycle_embeddings(model, limit=500)
         return changed, reused
 
 
@@ -119,25 +132,35 @@ async def log_embedding_coverage(config: OpportunityIntelligenceSettings) -> Non
         )
 
 
-async def run_evidence_sync(stop: asyncio.Event) -> None:
+async def run_evidence_sync(
+    stop: asyncio.Event, backfill_wakeup: asyncio.Event | None = None,
+) -> None:
     config = get_opportunity_intelligence_settings()
     logger.info("Independent evidence synchronization started")
-    while not stop.is_set():
-        try:
-            changed, reused = await synchronize_evidence_once(config)
-            logger.info(
-                "Independent evidence synchronization: changed=%s reused_vectors=%s",
-                changed, reused,
-            )
-            await log_embedding_coverage(config)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Independent evidence synchronization failed")
-        try:
-            await asyncio.wait_for(stop.wait(), timeout=config.rag_sync_interval_seconds)
-        except TimeoutError:
-            pass
+    wakeup = asyncio.Event()
+    register_sync_wakeup(wakeup)
+    try:
+        while not stop.is_set():
+            wakeup.clear()
+            try:
+                changed, reused = await synchronize_evidence_once(config)
+                logger.info(
+                    "Independent evidence synchronization: changed=%s reused_vectors=%s",
+                    changed, reused,
+                )
+                await log_embedding_coverage(config)
+                if changed and backfill_wakeup is not None:
+                    backfill_wakeup.set()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Independent evidence synchronization failed")
+            try:
+                await asyncio.wait_for(wakeup.wait(), timeout=config.rag_sync_interval_seconds)
+            except TimeoutError:
+                pass
+    finally:
+        unregister_sync_wakeup(wakeup)
 
 
 async def backfill_once(
@@ -191,7 +214,9 @@ async def backfill_once(
         return count
 
 
-async def run_embedding_backfill(stop: asyncio.Event, settings: Settings) -> None:
+async def run_embedding_backfill(
+    stop: asyncio.Event, settings: Settings, wakeup: asyncio.Event | None = None,
+) -> None:
     config = get_opportunity_intelligence_settings()
     key = config.rag_embedding_api_key
     if not key and config.rag_embedding_provider != "self_hosted":
@@ -207,6 +232,8 @@ async def run_embedding_backfill(stop: asyncio.Event, settings: Settings) -> Non
     failures = 0
     while not stop.is_set():
         delay = config.rag_backfill_interval_seconds
+        if wakeup is not None:
+            wakeup.clear()
         try:
             count = await backfill_once(config, key)
             if count:
@@ -225,9 +252,8 @@ async def run_embedding_backfill(stop: asyncio.Event, settings: Settings) -> Non
                 reason, delay,
             )
         try:
-            await asyncio.wait_for(
-                stop.wait(),
-                timeout=delay,
-            )
+            # Never bypass provider cooldown due to fresh evidence.
+            event = wakeup if wakeup is not None and not failures else stop
+            await asyncio.wait_for(event.wait(), timeout=delay)
         except TimeoutError:
             pass
