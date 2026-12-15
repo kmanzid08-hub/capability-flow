@@ -92,6 +92,33 @@ async def synchronize_evidence_once(config: OpportunityIntelligenceSettings) -> 
         return changed, reused
 
 
+async def log_embedding_coverage(config: OpportunityIntelligenceSettings) -> None:
+    """Report database-verified aggregate counts without exposing tenant information."""
+    model = f"{config.rag_embedding_provider}:{config.rag_embedding_model}"
+    async with AsyncSessionLocal() as session:
+        if session.bind is None or session.bind.dialect.name != "postgresql":
+            return
+        row = (await session.execute(text(
+            "SELECT count(*) AS total, "
+            "count(*) FILTER (WHERE e.embedding IS NOT NULL) AS any_model, "
+            "count(*) FILTER (WHERE e.embedding IS NOT NULL "
+            "AND e.embedding_model=:model) AS current_model, "
+            "count(DISTINCT e.person_id) AS people, "
+            "count(DISTINCT e.person_id) FILTER (WHERE e.embedding IS NOT NULL "
+            "AND e.embedding_model=:model) AS embedded_people "
+            "FROM consultant_evidence_index e "
+            "JOIN people p ON p.id=e.person_id AND p.organization_id=e.organization_id "
+            "JOIN organizations o ON o.id=e.organization_id "
+            "WHERE p.profile_status != 'ARCHIVED' AND o.status='ACTIVE'"
+        ), {"model": model})).one()
+        logger.info(
+            "Embedding coverage: model=%s total=%s any_model=%s "
+            "current_model=%s pending=%s people=%s embedded_people=%s",
+            model, row.total, row.any_model, row.current_model,
+            row.total - row.current_model, row.people, row.embedded_people,
+        )
+
+
 async def run_evidence_sync(stop: asyncio.Event) -> None:
     config = get_opportunity_intelligence_settings()
     logger.info("Independent evidence synchronization started")
@@ -102,6 +129,7 @@ async def run_evidence_sync(stop: asyncio.Event) -> None:
                 "Independent evidence synchronization: changed=%s reused_vectors=%s",
                 changed, reused,
             )
+            await log_embedding_coverage(config)
         except asyncio.CancelledError:
             raise
         except Exception:
