@@ -1,70 +1,61 @@
-"""Bounded, authenticated INT8 CPU inference without evidence persistence."""
+"""Authenticated low-memory multilingual static embedding service."""
 import os
-import hashlib
+
+# Set before importing numerical or Hugging Face libraries.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("RAYON_NUM_THREADS", "1")
+
+import logging
 import secrets
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import numpy as np
-import onnxruntime as ort
 from fastapi import FastAPI, Header, HTTPException
-from huggingface_hub import hf_hub_download
+from huggingface_hub import snapshot_download
+from model2vec import StaticModel
 from pydantic import BaseModel, Field
-from tokenizers import Tokenizer
 
-MODEL = "Xenova/multilingual-e5-small"
-REVISION = "761b726dd34fb83930e26aab4e9ac3899aa1fa78"
-MODEL_ID = MODEL + ":onnx-int8-mean-v3"
+MODEL = "minishlab/blink-multilingual-64M-int8"
 TOKEN = os.environ.get("RAG_SHARED_TOKEN") or os.environ["EMBEDDING_SERVICE_TOKEN"]
 LOCK = threading.Lock()
+logger = logging.getLogger("uvicorn.error")
+
+def encode(app: FastAPI, texts: list[str]) -> list[list[float]]:
+    # Static embeddings use the same representation for queries and documents.
+    rows = np.asarray(app.state.encoder.encode(texts), dtype=np.float32)
+    if rows.shape != (len(texts), 256) or not np.isfinite(rows).all():
+        raise HTTPException(503, "Invalid embedding")
+    norms = np.linalg.norm(rows, axis=1, keepdims=True)
+    if (norms <= 0).any():
+        raise HTTPException(422, "Input has no representable tokens")
+    return np.pad(rows / norms, ((0, 0), (0, 1280))).tolist()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    tokenizer_path = hf_hub_download(MODEL, "tokenizer.json", revision=REVISION)
-    model_path = hf_hub_download(MODEL, "onnx/model_quantized.onnx", revision=REVISION)
-    with open(model_path, "rb") as artifact:
-        if hashlib.file_digest(artifact, "sha256").hexdigest() != (
-            "f80102d3f2a1229f387d3c81909990d8945513e347b0eab049f7de3c6f98c193"
-        ):
-            raise RuntimeError("Unexpected quantized model checksum")
-    tokenizer = Tokenizer.from_file(tokenizer_path)
-    tokenizer.enable_truncation(max_length=512)
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 1
-    options.inter_op_num_threads = 1
-    options.enable_cpu_mem_arena = False
-    options.enable_mem_pattern = False
-    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-    app.state.tokenizer = tokenizer
-    app.state.session = ort.InferenceSession(
-        model_path, sess_options=options, providers=["CPUExecutionProvider"],
-    )
-    # Verify actual inference before accepting traffic.
-    query = np.array(encode(app, "query: financial audit"))
-    relevant = np.array(encode(app, "passage: audit financier et comptabilite"))
-    unrelated = np.array(encode(app, "passage: tropical fruit gardening"))
+    logger.info("Loading multilingual static INT8 model")
+    path = Path(snapshot_download(
+        MODEL,
+        revision=os.environ.get("RAG_MODEL_REVISION", "main"),
+        allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"],
+    ))
+    app.state.model_id = MODEL + "@" + path.name + ":model2vec-0.13.0-v1"
+    app.state.encoder = StaticModel.from_pretrained(path)
+    query, relevant, unrelated = np.asarray(encode(app, [
+        "financial audit and accounting",
+        "audit financier et comptabilite",
+        "tropical fruit gardening",
+    ]))
     if float(query @ relevant) <= float(query @ unrelated):
         raise RuntimeError("Multilingual retrieval smoke test failed")
+    logger.info("Embedding model ready: %s; multilingual smoke test passed", app.state.model_id)
     yield
 
 app = FastAPI(lifespan=lifespan)
-
-def encode(app: FastAPI, text: str) -> list[float]:
-    encoded = app.state.tokenizer.encode(text)
-    inputs = {
-        "input_ids": np.array([encoded.ids], dtype=np.int64),
-        "attention_mask": np.array([encoded.attention_mask], dtype=np.int64),
-        "token_type_ids": np.array([encoded.type_ids], dtype=np.int64),
-    }
-    session = app.state.session
-    outputs = session.run(None, {i.name: inputs[i.name] for i in session.get_inputs()})
-    hidden = outputs[0]
-    mask = inputs["attention_mask"][..., None]
-    vector = (hidden * mask).sum(axis=1)[0] / max(1, int(mask.sum()))
-    norm = float(np.linalg.norm(vector))
-    if vector.shape != (384,) or not np.isfinite(vector).all() or norm <= 0:
-        raise HTTPException(503, "Invalid embedding")
-    return (vector / norm).tolist() + [0.0] * 1152
 
 class Request(BaseModel):
     model: str
@@ -73,17 +64,20 @@ class Request(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "model": MODEL_ID}
+    return {"status": "ok", "model": app.state.model_id}
 
 @app.post("/embed")
 def embed(body: Request, authorization: str = Header(default="")):
     if not secrets.compare_digest(authorization, "Bearer " + TOKEN):
         raise HTTPException(401, "Unauthorized")
-    if body.model != MODEL_ID or body.task not in {"RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"}:
+    if body.model != app.state.model_id or body.task not in {
+        "RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT",
+    }:
         raise HTTPException(400, "Unsupported model or task")
     if any(not t.strip() or len(t) > 8000 for t in body.input):
         raise HTTPException(400, "Invalid input")
-    prefix = "query: " if body.task == "RETRIEVAL_QUERY" else "passage: "
     with LOCK:
-        vectors = [encode(app, prefix + t) for t in body.input]
-    return {"model": MODEL_ID, "embeddings": vectors}
+        vectors = []
+        for offset in range(0, len(body.input), 8):
+            vectors.extend(encode(app, body.input[offset:offset + 8]))
+    return {"model": app.state.model_id, "embeddings": vectors}
