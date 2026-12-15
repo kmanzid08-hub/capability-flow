@@ -468,13 +468,16 @@ def fuse_rankings(
     *,
     limit: int,
     embedded_fraction: float,
+    max_semantic_weight: float = 0.5,
 ) -> list[RetrievalHit]:
     """Coverage-aware reciprocal rank fusion. Keep lexical as the sparse prior."""
     if not semantic:
         return lexical[:limit]
     if not lexical:
         return semantic[:limit]
-    semantic_weight = min(0.5, max(0.0, embedded_fraction) * 0.5)
+    semantic_weight = min(1.0, max(0.0, embedded_fraction)) * min(
+        0.5, max(0.0, max_semantic_weight),
+    )
     if semantic_weight == 0:
         return lexical[:limit]
     scores: dict[uuid.UUID, float] = {}
