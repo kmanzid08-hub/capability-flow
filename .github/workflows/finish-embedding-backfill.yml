@@ -1,0 +1,101 @@
+name: Finish embedding backfill
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/finish-embedding-backfill.yml
+
+permissions: {}
+
+concurrency:
+  group: production-embedding-maintenance
+  cancel-in-progress: false
+
+jobs:
+  finish:
+    if: github.repository == 'kmanzid08-hub/capability-flow' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      id-token: write
+    steps:
+      - name: Track and complete the pending maintenance workload
+        shell: bash
+        run: |
+          python3 -u - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          URL = "https://capability-flow-api-s04z.onrender.com/api/v1/internal/embedding-maintenance"
+          AUDIENCE = "capability-flow-embedding-maintenance"
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(NoRedirect())
+
+          def read_json(url, headers, timeout):
+              request = urllib.request.Request(url, headers=headers)
+              with opener.open(request, timeout=timeout) as response:
+                  return json.load(response)
+
+          def status():
+              # Refresh the short-lived GitHub OIDC token every request.
+              url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+              sep = "&" if "?" in url else "?"
+              url += sep + urllib.parse.urlencode({"audience": AUDIENCE})
+              token = read_json(url, {
+                  "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"],
+              }, 30)["value"]
+              return read_json(URL, {"Authorization": "Bearer " + token}, 120)
+
+          started = time.monotonic()
+          deadline = started + 140 * 60
+          last_progress = started
+          last_indexed = None
+          while time.monotonic() < deadline:
+              try:
+                  state = status()
+                  if (
+                      state.get("status") not in {"pending", "complete"}
+                      or not all(isinstance(state.get(k), int)
+                                 for k in ("total", "indexed", "pending"))
+                      or not 0 <= state["indexed"] <= state["total"]
+                      or state["pending"] != state["total"] - state["indexed"]
+                  ):
+                      raise ValueError("Invalid maintenance response")
+                  if state["pending"] == 0 and state["status"] == "complete":
+                      print("Database confirms embedding backfill complete.")
+                      break
+                  if last_indexed is None or state["indexed"] > last_indexed:
+                      last_indexed = state["indexed"]
+                      last_progress = time.monotonic()
+                      print("Maintenance workload is progressing.")
+                  else:
+                      print("Backlog remains; checking progress.")
+                  if time.monotonic() - last_progress > 30 * 60:
+                      raise SystemExit("Backfill made no progress for 30 minutes; inspect Render logs.")
+                  time.sleep(180)
+              except urllib.error.HTTPError as exc:
+                  if exc.code in (401, 403):
+                      raise SystemExit("Maintenance authentication rejected.")
+                  # Deployment and free-tier startup can return 404/503 temporarily.
+                  if time.monotonic() - last_progress > 30 * 60:
+                      raise SystemExit("Maintenance endpoint unavailable for 30 minutes.")
+                  print("Maintenance endpoint temporarily unavailable; retrying.")
+                  time.sleep(60)
+              except (OSError, ValueError, KeyError) as exc:
+                  if time.monotonic() - last_progress > 30 * 60:
+                      raise SystemExit("Maintenance status unavailable for 30 minutes.")
+                  print("Maintenance status temporarily unavailable; retrying.")
+                  time.sleep(60)
+          else:
+              raise SystemExit("Maintenance time limit reached; committed work is preserved.")
+          PY

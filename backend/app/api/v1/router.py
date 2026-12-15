@@ -4,6 +4,7 @@ from app.api.v1 import (
     auth,
     capabilities,
     documents,
+    embedding_maintenance,
     experiences,
     members,
     opportunities,
@@ -32,3 +33,4 @@ api_router.include_router(experiences.router)
 api_router.include_router(documents.router)
 api_router.include_router(profile_ai.router)
 api_router.include_router(opportunities.router)
+api_router.include_router(embedding_maintenance.router)
