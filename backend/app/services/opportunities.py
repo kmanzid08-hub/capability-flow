@@ -61,7 +61,10 @@ from app.services.explicit_staffing import reconcile_explicit_staffing
 from app.services.matching import CandidateEvaluation, MatchingEngine, PersonProfile
 from app.services.opportunity_metadata import suggest_metadata
 from app.services.opportunity_source_storage import OpportunitySourceStorage
-from app.services.requirement_deduplication import linked_proof_groups, reconcile_duplicate_requirements
+from app.services.requirement_deduplication import (
+    linked_proof_groups,
+    reconcile_duplicate_requirements,
+)
 from app.services.requirement_extraction import (
     GeminiRequirementExtractor,
     RequirementExtractionError,
