@@ -42,6 +42,15 @@ from app.models.opportunity_enums import (
 from app.repositories.opportunities import OpportunityRepository
 from app.schemas.opportunity import ExtractedOpportunity, OpportunityCreate, OpportunityUpdate
 from app.services.ai_jobs import AIJobService
+from app.services.analysis_checkpoints import (
+    CHECKPOINT_VERSION,
+    candidate_facts,
+    checkpoint_data,
+    completed_extraction,
+    profile_fingerprint,
+    restore_role,
+    role_fingerprint,
+)
 from app.services.consultant_retrieval import (
     ConsultantEvidenceRetriever,
     shortlist_metrics,
@@ -700,6 +709,9 @@ class OpportunityService:
         *,
         resume_interrupted: bool = False,
         reuse_analysis_version: int | None = None,
+        resume_job_id: uuid.UUID | None = None,
+        job_queued_at: datetime | None = None,
+        job_attempt: int = 1,
     ) -> OpportunityAnalysis:
         if resume_interrupted:
             await self._recover_stale_analysis(
@@ -759,8 +771,13 @@ class OpportunityService:
         # refresh() opens a transaction; close it before multi-minute AI extraction.
         await self.session.commit()
         try:
-            reused_extraction: ExtractedOpportunity | None = None
-            reused_model: str | None = None
+            extraction_started = perf_counter()
+            reused_extraction = completed_extraction(previous, source_text, resume_job_id)
+            retry_checkpoint = checkpoint_data(previous) if reused_extraction is not None else {}
+            reused_model = previous.model_name if reused_extraction is not None and previous else None
+            if reused_extraction is not None:
+                logger.info("Resuming durable extraction: opportunity=%s job=%s",
+                            opportunity_id, resume_job_id)
             if reuse_analysis_version is not None:
                 saved = await self.session.scalar(
                     select(OpportunityAnalysis).where(
@@ -900,7 +917,11 @@ class OpportunityService:
                 extracted, source_text,
             )
             source_review = review_source_requirements(extracted, source_text, merged_roles)
-            await self._persist_extracted(opportunity, analysis, extracted)
+            await self._persist_extracted(
+                opportunity, analysis, extracted, resume_job_id=resume_job_id,
+                retry_checkpoint=retry_checkpoint,
+            )
+            extraction_seconds = round(perf_counter() - extraction_started, 3)
             self._save_diagnostic(analysis, "source", {
                 **source_review.as_json(), "preferred_corrected": preferred_corrected,
                 "duplicate_requirements_removed": duplicates_removed,
@@ -933,7 +954,8 @@ class OpportunityService:
             analysis.status = AnalysisStatus.MATCHING
             await self.session.commit()
             await self._run_matching(
-                opportunity, analysis, partial_review=partial_review
+                opportunity, analysis, partial_review=partial_review,
+                retry_checkpoint=retry_checkpoint, resume_job_id=resume_job_id,
             )
             analysis.status = (
                 AnalysisStatus.NEEDS_REVIEW
@@ -949,6 +971,19 @@ class OpportunityService:
                 )
                 analysis.readiness_score = None
             analysis.completed_at = datetime.now(UTC)
+            queued_at = job_queued_at or analysis.started_at or analysis.completed_at
+            if queued_at.tzinfo is None:
+                queued_at = queued_at.replace(tzinfo=UTC)
+            performance = (analysis.analysis_diagnostics or {}).get("performance")
+            self._save_diagnostic(analysis, "performance", {
+                **(performance if isinstance(performance, dict) else {}),
+                "total_elapsed_seconds": round(
+                    (analysis.completed_at - queued_at).total_seconds(), 3,
+                ),
+                "extraction_seconds": extraction_seconds,
+                "attempts": job_attempt,
+                "extraction_reused": reused_extraction is not None,
+            })
             if not workflow_locked:
                 opportunity.status = (
                     OpportunityStatus.NEEDS_REVIEW
@@ -986,9 +1021,17 @@ class OpportunityService:
         opportunity: Opportunity,
         analysis: OpportunityAnalysis,
         extracted: ExtractedOpportunity,
+        *,
+        resume_job_id: uuid.UUID | None = None,
+        retry_checkpoint: dict[str, object] | None = None,
     ) -> None:
         analysis.extracted_summary = extracted.summary
-        analysis.extracted_metadata = extracted.model_dump(mode="json")
+        metadata = extracted.model_dump(mode="json")
+        if resume_job_id is not None:
+            metadata["_resume_job_id"] = str(resume_job_id)
+        if retry_checkpoint:
+            metadata["_matching_checkpoint"] = retry_checkpoint
+        analysis.extracted_metadata = metadata
         if extracted.title and (
             not opportunity.title
             or opportunity.title.lower().startswith("untitled")
@@ -1078,8 +1121,21 @@ class OpportunityService:
     async def _run_matching(
         self, opportunity: Opportunity, analysis: OpportunityAnalysis,
         *, partial_review: bool = False,
+        retry_checkpoint: dict[str, object] | None = None,
+        resume_job_id: uuid.UUID | None = None,
     ) -> None:
         profiles = await self.matching.load_profiles()
+        profile_hash = (
+            await run_in_threadpool(profile_fingerprint, profiles)
+            if resume_job_id is not None else ""
+        )
+        prior_checkpoint = retry_checkpoint or {}
+        saved_roles = prior_checkpoint.get("roles")
+        role_checkpoints: dict[str, object] = (
+            dict(saved_roles)
+            if isinstance(saved_roles, dict) and prior_checkpoint.get("profiles") == profile_hash
+            else {}
+        )
         roles = await self.repo.roles(analysis.id)
         # SQLAlchemy autobegins on SELECT. End this read transaction before
         # CPU-heavy matching so PostgreSQL cannot kill it as idle-in-transaction.
@@ -1196,10 +1252,22 @@ class OpportunityService:
             await self.session.commit()
 
             evaluation_started = perf_counter()
-            evaluations: list[CandidateEvaluation] = []
+            restored = (
+                await restore_role(
+                    self.session, self.organization_id, opportunity.id,
+                    prior_checkpoint, profile_hash, role, requirements, profiles,
+                    candidate_limit,
+                )
+                if profile_hash and prior_checkpoint else None
+            )
+            if restored is not None:
+                await self.session.commit()
+                logger.info("Resumed completed role matching: role=%s candidates=%s",
+                            role.id, len(restored))
+            evaluations: list[CandidateEvaluation] = restored if restored is not None else []
             # Pure evaluation uses already loaded ORM fields; no session access
             # inside the threadpool. Bound memory while keeping the event loop free.
-            for offset in range(0, len(profiles), 16):
+            for offset in range(0, len(profiles) if restored is None else 0, 16):
                 evaluations.extend(await run_in_threadpool(
                     self.matching.evaluate_batch,
                     profiles[offset:offset + 16], requirements, role.title,
@@ -1393,7 +1461,8 @@ class OpportunityService:
                         )
                     )
                 persisted.append((match, evaluation))
-                persisted_by_assignment[(role.id, evaluation.person.id)] = match
+                if staffing_class(evaluation) in {"qualified", "verification"}:
+                    persisted_by_assignment[(role.id, evaluation.person.id)] = match
             # Parent IDs are allocated before insert; one batched flush for
             # all parents, then batch the child rows instead of N network flushes.
             await self.session.flush()
@@ -1406,16 +1475,33 @@ class OpportunityService:
                     role.id,
                     role.title,
                     role.quantity,
-                    [item[1] for item in persisted],
+                    [item[1] for item in persisted
+                     if staffing_class(item[1]) in {"qualified", "verification"}],
                 )
             )
             self._save_diagnostic(analysis, "retrieval", {
                 **rag_report, "roles": list(rag_roles),
             })
+            # Candidate rows, requirement evidence and compact checkpoint commit
+            # together. The checkpoint references only durable rows in this tenant.
+            if profile_hash:
+                role_checkpoints[str(role.sort_order)] = {
+                    "role_id": str(role.id),
+                    "signature": role_fingerprint(role.title, requirements, candidate_limit),
+                    "candidates": candidate_facts(evaluations),
+                }
+                metadata = dict(analysis.extracted_metadata or {})
+                metadata["_matching_checkpoint"] = {
+                    "version": CHECKPOINT_VERSION,
+                    "profiles": profile_hash,
+                    "roles": dict(role_checkpoints),
+                }
+                analysis.extracted_metadata = metadata
             await self.session.commit()
             row = {
                 "role": role.title, "profiles": len(profiles),
                 "retained": len(evaluations), "requirements": len(requirements),
+                "resumed": restored is not None,
                 "evaluation_seconds": evaluation_seconds,
                 "retrieval_seconds": retrieval_seconds,
                 "persistence_seconds": round(perf_counter() - persist_started, 3),
@@ -1465,6 +1551,9 @@ class OpportunityService:
         team_requirements = await self.repo.team_requirements(analysis.id)
         await self.session.commit()
 
+        # Evaluate each person's collective requirements at most once, even
+        # when the optimizer considers many overlapping team compositions.
+        constraint_cache: dict[tuple[uuid.UUID, uuid.UUID], MatchStatus] = {}
         assessed_options: list[
             tuple[
                 TeamOption,
@@ -1474,8 +1563,10 @@ class OpportunityService:
             ]
         ] = []
         for option in options:
-            team_assessment = self._assess_team_constraints(
-                option.assignments, team_requirements, profiles_by_person
+            team_assessment = await run_in_threadpool(
+                self._assess_team_constraints,
+                option.assignments, team_requirements, profiles_by_person,
+                constraint_cache=constraint_cache,
             )
             role_failures = tuple(
                 f"Vacant: {role.role_title} ({role.quantity - filled} slot(s))"
@@ -1827,6 +1918,7 @@ class OpportunityService:
         assignments: list[TeamAssignment],
         requirements: list[TeamRequirement],
         profiles_by_person: dict[uuid.UUID, PersonProfile],
+        *, constraint_cache: dict[tuple[uuid.UUID, uuid.UUID], MatchStatus] | None = None,
     ) -> TeamConstraintAssessment:
         confirmed_gaps: list[str] = []
         unverified: list[str] = []
@@ -1858,10 +1950,17 @@ class OpportunityService:
                     unverified_count += 1
                     continue
 
-                result = self.matching.evaluate_requirement(profile, proxy)
-                if result.status == MatchStatus.MATCHED:
+                cache_key = (requirement.id, assignment.candidate.person.id)
+                result_status = (
+                    constraint_cache.get(cache_key) if constraint_cache is not None else None
+                )
+                if result_status is None:
+                    result_status = self.matching.evaluate_requirement(profile, proxy).status
+                    if constraint_cache is not None:
+                        constraint_cache[cache_key] = result_status
+                if result_status == MatchStatus.MATCHED:
                     matched_count += 1
-                elif result.status == MatchStatus.UNVERIFIED:
+                elif result_status == MatchStatus.UNVERIFIED:
                     unverified_count += 1
 
             needed = max(requirement.minimum_count or 1, 1)
