@@ -25,7 +25,12 @@ from app.models.opportunity import (
 )
 from app.models.opportunity_enums import AnalysisStatus
 from app.schemas.opportunity import ExtractedOpportunity
-from app.services.matching import CandidateEvaluation, Evidence, PersonProfile, RequirementEvaluation
+from app.services.matching import (
+    CandidateEvaluation,
+    Evidence,
+    PersonProfile,
+    RequirementEvaluation,
+)
 
 CHECKPOINT_VERSION = 1
 
