@@ -310,12 +310,18 @@ export type OpportunityAnalysis = {
     performance?: {
       index_seconds: number;
       elapsed_seconds: number;
+      total_elapsed_seconds?: number;
+      extraction_seconds?: number;
+      attempts?: number;
+      extraction_reused?: boolean;
       roles: {
         role: string;
         profiles: number;
         retained: number;
         requirements: number;
         evaluation_seconds: number;
+        resumed?: boolean;
+        linked_proof_groups?: number;
         retrieval_seconds: number;
         persistence_seconds: number;
       }[];
