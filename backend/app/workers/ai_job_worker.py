@@ -145,7 +145,7 @@ class AIJobWorker:
                     self._running_jobs.pop(job.id, None)
                     signal_evidence_sync()
                     # Reclaim cyclic result graphs promptly between jobs.
-                    gc.collect()
+                    await asyncio.to_thread(gc.collect)
 
     async def _claim_next(self) -> AIJob | None:
         async with AsyncSessionLocal() as session:
