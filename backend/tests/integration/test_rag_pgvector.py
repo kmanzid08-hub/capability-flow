@@ -153,9 +153,16 @@ async def test_tenant_isolation_person_level_retrieval_and_vector_similarity(
                 api_key="mock", provider="self_hosted", model=pinned_model,
                 batch_size=2, max_batches=1,
             ) == 2
-            assert await retriever.recycle_embeddings(model_id) >= 0
-            assert (await retriever.coverage(model_id))["embedded_records"] >= 2
-            assert (await retriever.coverage("gemini:fair-test"))["embedded_records"] < 9
+            assert (await retriever.coverage(model_id))["embedded_records"] == 2
+            assert (await retriever.coverage("gemini:fair-test"))["embedded_records"] == 7
+            await session.rollback()
+            assert await retriever.embed_missing(
+                api_key="mock", provider="self_hosted", model=pinned_model,
+                batch_size=2, max_batches=1,
+            ) == 2
+            assert await retriever.recycle_embeddings(model_id) == 5
+            assert (await retriever.coverage(model_id))["embedded_records"] == 9
+            assert (await retriever.coverage("gemini:fair-test"))["embedded_records"] == 0
             stored_model = await session.scalar(text(
                 "SELECT embedding_model FROM consultant_evidence_index "
                 "WHERE organization_id=:org AND embedding_model=:model LIMIT 1"
