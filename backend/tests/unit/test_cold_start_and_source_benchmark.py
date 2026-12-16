@@ -249,3 +249,31 @@ def test_application_logging_is_info_and_idempotent() -> None:
         logger.setLevel(saved[0])
         logger.propagate = saved[1]
         logger.handlers[:] = saved[2]
+
+
+def test_independent_weight_metrics_and_unjudged_candidates() -> None:
+    from scripts.evaluate_retrieval_labels import evaluate
+
+    first, second, third = (str(uuid.uuid4()) for _ in range(3))
+    role_id = str(uuid.uuid4())
+    export = {
+        "analysis_id": "test-analysis",
+        "roles": [{
+            "role_id": role_id, "role": "Expert",
+            "benchmark": {"lexical": [first, second, third], "hybrid": [second, first, third]},
+            "weight_trials": [{"max_semantic_weight": 0.25, "ranking": [first, third, second]}],
+        }],
+    }
+    labels = {
+        "analysis_id": "test-analysis",
+        "review_labels": {role_id: {first: True, second: False, third: None}},
+    }
+    rows = evaluate(export, labels)
+    assert {row["method"] for row in rows} == {
+        "lexical", "hybrid", "semantic_weight_0.25",
+    }
+    assert all(row["judgment_coverage"] == pytest.approx(2 / 3) for row in rows)
+    assert all(row["judged_precision"] == 0.5 for row in rows)
+    assert all(row["judged_recall"] == 1.0 for row in rows)
+    with pytest.raises(ValueError, match="different analysis"):
+        evaluate(export, {**labels, "analysis_id": "wrong"})
