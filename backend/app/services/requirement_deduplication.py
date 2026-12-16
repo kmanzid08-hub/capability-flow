@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from app.models.opportunity import OpportunityRequirement
 from app.models.opportunity_enums import RequirementImportance, RequirementType
 from app.schemas.opportunity import ExtractedOpportunity, RequirementDraft, RoleDraft
+from app.services.evidence_reasoning import documentary_proof_subject
+from app.services.matching_semantics import meaningful_tokens
 from app.services.requirement_normalization import (
     normalize_requirement_fields,
     normalize_requirement_minimum_count,
@@ -206,15 +208,35 @@ def linked_proof_groups(
         by_excerpt.setdefault(quote, []).append(req)
     result = {}
     for quote, group in by_excerpt.items():
-        if len(group) != 2:
+        documents = [r for r in group if r.requirement_type == RequirementType.DOCUMENT]
+        experiences = [
+            r for r in group if r.requirement_type in {
+                RequirementType.EXPERIENCE, RequirementType.PROJECT_EXPERIENCE,
+            }
+            and not getattr(r, "minimum_years", None)
+            and not getattr(r, "minimum_count", None)
+        ]
+        if len(documents) != 1 or len(experiences) != 1:
             continue
-        experience = next((r for r in group if r.requirement_type in {
-            RequirementType.EXPERIENCE, RequirementType.PROJECT_EXPERIENCE,
-        }), None)
-        document = next((r for r in group if r.requirement_type == RequirementType.DOCUMENT), None)
+        document, experience = documents[0], experiences[0]
+        # Never group a separately stated years threshold with the proof of
+        # a particular assignment. When a shared excerpt has multiple criteria,
+        # identify the specific experience named immediately before the proof.
+        if len(group) != 2 or re.search(r"\byears?\b", quote):
+            subject = documentary_proof_subject(document.source_excerpt)
+            target = " ".join(filter(None, (
+                experience.label, getattr(experience, "normalized_value", None),
+                " ".join(getattr(experience, "values_json", None) or []),
+            )))
+            subject_terms = meaningful_tokens(subject)
+            if (
+                not subject_terms
+                or len(subject_terms & meaningful_tokens(target))
+                < max(2, len(subject_terms) * 0.6)
+            ):
+                continue
         if (
-            experience is None or document is None
-            or experience.importance != document.importance
+            experience.importance != document.importance
             or not document.minimum_count
             or len(_CERTIFICATE_WORD.findall(quote)) != 1
             or not _CERTIFICATE_WORD.search(document.label)

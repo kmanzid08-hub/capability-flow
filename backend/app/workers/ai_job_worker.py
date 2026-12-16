@@ -201,12 +201,18 @@ class AIJobWorker:
             await asyncio.gather(heartbeat_task, return_exceptions=True)
 
         async with AsyncSessionLocal() as session:
-            await AIJobQueueService(session, self.settings).succeed(
+            committed = await AIJobQueueService(session, self.settings).succeed(
                 job.id,
                 self.worker_id,
                 result,
             )
-        logger.info("AI job completed: job_id=%s type=%s", job.id, job.job_type.value)
+        if committed:
+            logger.info(
+                "AI job completed: job_id=%s type=%s attempts=%s",
+                job.id, job.job_type.value, job.attempt_count,
+            )
+        else:
+            logger.warning("AI job completion not committed: lease lost job_id=%s", job.id)
         return result
 
     async def _dispatch(self, job: AIJob) -> dict[str, object]:

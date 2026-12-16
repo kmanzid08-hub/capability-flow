@@ -332,6 +332,7 @@ export type OpportunityAnalysis = {
       mode: string;
       profiles: number;
       backfill_mode?: string;
+      embedding_readiness?: { status: string; attempts: number; elapsed_seconds: number };
       coverage?: {
         records: number;
         people: number;

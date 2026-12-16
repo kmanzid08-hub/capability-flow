@@ -284,10 +284,10 @@ class AIJobQueueService:
         job_id: uuid.UUID,
         worker_id: str,
         result: dict[str, object] | None = None,
-    ) -> None:
+    ) -> bool:
         job = await self.repo.get(job_id)
         if job is None or job.worker_id != worker_id:
-            return
+            return False
         now = utc_now()
         job.status = AIJobStatus.SUCCEEDED
         job.completed_at = now
@@ -300,6 +300,7 @@ class AIJobQueueService:
         job.last_error_code = None
         job.last_error_message = None
         await self.session.commit()
+        return True
 
     async def cancel(self, job_id: uuid.UUID, worker_id: str) -> None:
         job = await self.repo.get(job_id)
