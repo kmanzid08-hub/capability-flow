@@ -759,6 +759,13 @@ export function OpportunityPage() {
                             </p>
                           </div>
                         )}
+                        {retrieval.embedding_readiness && (
+                          <p className="mt-2 text-xs text-slate-500">
+                            Embedding readiness: {retrieval.embedding_readiness.status.replaceAll("_", " ")}
+                            {" · "}{retrieval.embedding_readiness.elapsed_seconds.toFixed(1)}s
+                            {" · "}{retrieval.embedding_readiness.attempts} probe(s)
+                          </p>
+                        )}
                         {retrieval.coverage && (
                           <p className="mt-2 text-xs text-slate-500">
                             At analysis time: {retrieval.coverage.embedded_records}/{retrieval.coverage.records} records ·{" "}
@@ -773,6 +780,16 @@ export function OpportunityPage() {
                               const blob = new Blob([JSON.stringify({
                                 analysis_id: analysis.id,
                                 opportunity_id: analysis.opportunity_id,
+                                review_instructions: "Independently review the source and consultant evidence. True = qualified/relevant; false = judged not qualified/relevant; null = unreviewed. Do not infer labels from engine rankings.",
+                                review_labels: Object.fromEntries(
+                                  retrieval.roles.filter(role => role.benchmark && role.role_id).map(role => [
+                                    role.role_id!,
+                                    Object.fromEntries([
+                                      ...Object.values(role.benchmark!).flat(),
+                                      ...(role.weight_trials ?? []).flatMap(trial => trial.ranking),
+                                    ].map(id => [id, null])),
+                                  ]),
+                                ),
                                 roles: retrieval.roles.filter(role => role.benchmark).map(role => ({
                                   role_id: role.role_id,
                                   role: role.role,
@@ -787,7 +804,7 @@ export function OpportunityPage() {
                               anchor.click();
                               setTimeout(() => URL.revokeObjectURL(url), 1000);
                             }}
-                          >Export rankings for independent review</button>
+                          >Export rankings and independent review template</button>
                         )}
                         <div className="mt-3 divide-y divide-slate-100">
                           {retrieval.roles.map((role, i) => (
