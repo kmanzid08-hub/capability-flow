@@ -18,6 +18,8 @@ from app.models.opportunity_enums import MatchStatus, RequirementImportance, Req
 from app.models.person import Person
 from app.services.evidence_reasoning import (
     component_groups,
+    documentary_proof_subject,
+    duration_is_strict,
     positive_clause,
     record_strength,
     scoped_experience_targets,
@@ -716,6 +718,7 @@ class MatchingEngine:
     def _document(self, profile: PersonProfile, req: RequirementLike) -> RequirementEvaluation:
         targets = self._targets(req)
         minimum = req.minimum_count or 1
+        proof_subject = documentary_proof_subject(getattr(req, "source_excerpt", None))
 
         certificate_required = bool(re.search(
             r"\b(?:certificate|certificates|reference letters?|proof of completion)\b",
@@ -739,9 +742,14 @@ class MatchingEngine:
                 title_text, re.I,
             ):
                 return 0.0
+            texts = (document.title, document.description, document.original_filename)
+            # A certificate from an unrelated assignment cannot prove the
+            # experience identified in the source, even when the extracted
+            # certificate label is generic.
+            if proof_subject and record_strength(texts, proof_subject) < 0.88:
+                return 0.0
             if not targets:
                 return 1.0
-            texts = (document.title, document.description, document.original_filename)
             return max(
                 (record_strength(texts, target) for target in targets),
                 default=0.0,
@@ -786,8 +794,10 @@ class MatchingEngine:
             strength = (
                 max((best_strength(texts, target) for target in targets), default=0.0)
                 if targets
-                else 0.0
+                else (record_strength(texts, proof_subject) if proof_subject else 0.0)
             )
+            if proof_subject and record_strength(texts, proof_subject) < 0.75:
+                continue
             if strength >= 0.75:
                 project_evidence.append(Evidence("project", project.project_name, project.role))
 
@@ -830,6 +840,12 @@ class MatchingEngine:
     def _experience(self, profile: PersonProfile, req: RequirementLike) -> RequirementEvaluation:
         targets = self._targets(req)
         operator = normalize(req.operator or "match").replace(" ", "_")
+        strict = duration_is_strict(
+            req.label, getattr(req, "source_excerpt", None), req.minimum_years or 0.0,
+        )
+
+        def duration_met(years: float, minimum: float) -> bool:
+            return years > minimum if strict else years >= minimum
 
         evidence_records: list[TextEvidence] = []
         for employment_item in profile.employment:
@@ -882,7 +898,7 @@ class MatchingEngine:
             )
             years = months / 12
             minimum = req.minimum_years or 0.0
-            if evidence_records and (not minimum or years >= minimum):
+            if evidence_records and (not minimum or duration_met(years, minimum)):
                 return RequirementEvaluation(
                     MatchStatus.UNVERIFIED if req.evidence_required else MatchStatus.MATCHED,
                     1.0,
@@ -1011,7 +1027,7 @@ class MatchingEngine:
                 source_wording = normalize(
                     req.label + " " + (getattr(req, "source_excerpt", None) or "")
                 )
-                if years >= minimum and weakest_years < minimum:
+                if duration_met(years, minimum) and not duration_met(weakest_years, minimum):
                     if "each" not in source_wording.split():
                         return RequirementEvaluation(
                             MatchStatus.UNVERIFIED, 0.65,
@@ -1033,7 +1049,7 @@ class MatchingEngine:
             Evidence(record.source, record.label, record.detail) for record, _ in matches[:5]
         ]
 
-        if minimum and years < minimum:
+        if minimum and not duration_met(years, minimum):
             if undated or near_duration:
                 return RequirementEvaluation(
                     MatchStatus.UNVERIFIED,
