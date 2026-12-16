@@ -238,3 +238,69 @@ def record_strength(texts: tuple[str | None, ...], target: str) -> float:
         joined = semantic_strength(_joined_context(texts), canonical_phrase(alternative))
         scores.append(max(direct, min(0.84, joined)))
     return max(scores, default=0.0)
+
+
+def documentary_proof_subject(source_excerpt: str | None) -> str | None:
+    """Return the subject of an explicit experience-to-certificate proof link.
+
+    A shared bullet may include a duration criterion followed by a distinct
+    assignment experience. Bind the certificates to the latter, not to an
+    arbitrary generic certificate or all experience in the bullet.
+    """
+    if not source_excerpt:
+        return None
+    quote = " ".join(source_excerpt.split())
+    links = list(re.finditer(
+        r"\b(?:demonstrated|evidenced|supported|proven|substantiated)\s+by\b",
+        quote, re.I,
+    ))
+    if len(links) != 1:
+        return None
+    link = links[0]
+    suffix = quote[link.end():]
+    if not re.search(r"\b(?:certificates?|reference letters?)\b", suffix, re.I):
+        return None
+    prefix = quote[:link.start()].strip(" ,;")
+    clauses = list(re.finditer(r"\bexperience\s+(?:of|in|with)\s+", prefix, re.I))
+    if not clauses:
+        return None
+    subject = prefix[clauses[-1].end():].strip(" ,;.")
+    subject = re.sub(
+        r"^(?:the field of|rendering|providing|conducting|undertaking|delivering)\s+",
+        "", subject, flags=re.I,
+    )
+    subject = re.sub(r"\s+services$", "", subject, flags=re.I).strip()
+    if (
+        not 2 <= len(subject.split()) <= 18
+        or re.search(r"[;.]|\byears?\b", subject, re.I)
+    ):
+        return None
+    return subject
+
+
+def duration_is_strict(label: str, source_excerpt: str | None, minimum: float) -> bool:
+    """Apply a strict threshold only when explicit wording refers to that duration."""
+    if minimum <= 0:
+        return False
+    words = {
+        "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+        "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    }
+    pattern = re.compile(
+        r"\b(?:more than|over|greater than)\s+"
+        r"(\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten)"
+        r"(?:\s*\(\d+\))?\s+years?\b",
+        re.I,
+    )
+    # Require a duration in the label before borrowing a source threshold.
+    texts = [label]
+    if source_excerpt and re.search(r"\byears?\b", label, re.I):
+        texts.append(source_excerpt)
+    for value in texts:
+        matches = pattern.findall(value)
+        if len(matches) == 1:
+            token = matches[0].lower()
+            number = float(words[token]) if token in words else float(token)
+            if number == minimum:
+                return True
+    return False
