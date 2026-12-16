@@ -57,6 +57,7 @@ from app.services.consultant_retrieval import (
     shortlist_metrics,
     summarize_shadow_recall,
 )
+from app.services.embedding_readiness import permanent_query_failure, wait_for_embedding_service
 from app.services.explicit_staffing import reconcile_explicit_staffing
 from app.services.matching import CandidateEvaluation, MatchingEngine, PersonProfile
 from app.services.opportunity_metadata import suggest_metadata
@@ -781,6 +782,23 @@ class OpportunityService:
         analysis_id = analysis.id
         # refresh() opens a transaction; close it before multi-minute AI extraction.
         await self.session.commit()
+        # Wake the free embedding service only for a real evaluation, in
+        # parallel with extraction. This task has a finite deadline and is
+        # cancelled on every exit, including an interrupted durable job.
+        embedding_readiness = None
+        if (
+            self.settings.rag_shadow_enabled
+            and self.settings.rag_embedding_provider == "self_hosted"
+            and self.settings.rag_embedding_service_url
+            and self.settings.rag_embedding_api_key
+        ):
+            embedding_readiness = asyncio.create_task(
+                wait_for_embedding_service(
+                    self.settings.rag_embedding_service_url,
+                    self.settings.rag_embedding_model,
+                ),
+                name="opportunity-embedding-readiness",
+            )
         try:
             extraction_started = perf_counter()
             reused_extraction = completed_extraction(previous, source_text, resume_job_id)
@@ -969,6 +987,7 @@ class OpportunityService:
             await self._run_matching(
                 opportunity, analysis, partial_review=partial_review,
                 retry_checkpoint=retry_checkpoint, resume_job_id=resume_job_id,
+                embedding_readiness=embedding_readiness,
             )
             analysis.status = (
                 AnalysisStatus.NEEDS_REVIEW
@@ -1005,6 +1024,14 @@ class OpportunityService:
                 )
             await self.session.commit()
             await self.session.refresh(analysis)
+            logger.info(
+                "Opportunity analysis completed: opportunity=%s analysis=%s version=%s "
+                "status=%s attempt=%s elapsed_seconds=%.3f extraction_seconds=%.3f "
+                "extraction_reused=%s readiness=%s",
+                opportunity_id, analysis.id, analysis.version, analysis.status.value,
+                job_attempt, (analysis.completed_at - queued_at).total_seconds(),
+                extraction_seconds, reused_extraction is not None, analysis.readiness_score,
+            )
             return analysis
         except Exception as exc:
             await self.session.rollback()
@@ -1028,6 +1055,10 @@ class OpportunityService:
                     ),
                 ) from exc
             raise
+        finally:
+            if embedding_readiness is not None:
+                embedding_readiness.cancel()
+                await asyncio.gather(embedding_readiness, return_exceptions=True)
 
     async def _persist_extracted(
         self,
@@ -1136,6 +1167,7 @@ class OpportunityService:
         *, partial_review: bool = False,
         retry_checkpoint: dict[str, object] | None = None,
         resume_job_id: uuid.UUID | None = None,
+        embedding_readiness: asyncio.Task[dict[str, object]] | None = None,
     ) -> None:
         profiles = await self.matching.load_profiles()
         profile_hash = (
@@ -1240,6 +1272,8 @@ class OpportunityService:
         persisted_by_assignment: dict[tuple[object, uuid.UUID], CandidateMatch] = {}
         candidate_limit = self.settings.opportunity_max_candidates_per_role
         prune_threshold = max(candidate_limit * 2, candidate_limit + 1)
+        readiness_reported = False
+        consecutive_query_failures = 0
 
         for role in roles:
             requirements = await self.repo.requirements(role.id)
@@ -1326,7 +1360,13 @@ class OpportunityService:
                             rag_session, self.organization_id
                         )
                         embedding = None
-                        if embedding_key:
+                        if embedding_readiness is not None and not readiness_reported:
+                            readiness_reported = True
+                            readiness = await embedding_readiness
+                            rag_report["embedding_readiness"] = readiness
+                            if readiness.get("status") in {"model_mismatch", "rejected"}:
+                                embedding_key = None
+                        if embedding_key and consecutive_query_failures < 2:
                             try:
                                 embedding = await asyncio.wait_for(
                                     retriever.embed_query(
@@ -1335,13 +1375,22 @@ class OpportunityService:
                                         model=self.settings.rag_embedding_model,
                                         provider=self.settings.rag_embedding_provider,
                                     ),
-                                    timeout=15.0,
+                                    timeout=(
+                                        25.0
+                                        if self.settings.rag_embedding_provider == "self_hosted"
+                                        else 15.0
+                                    ),
                                 )
-                            except Exception:
-                                embedding_key = None
+                                consecutive_query_failures = 0
+                            except Exception as exc:
+                                consecutive_query_failures += 1
+                                if permanent_query_failure(exc):
+                                    embedding_key = None
                                 logger.warning(
-                                    "RAG query embedding unavailable; continuing lexically",
-                                    exc_info=True,
+                                    "RAG query embedding unavailable for role=%s "
+                                    "error_type=%s consecutive_failures=%s; "
+                                    "continuing lexically",
+                                    role.id, type(exc).__name__, consecutive_query_failures,
                                 )
                         coverage = rag_report.get("coverage")
                         fraction = (
