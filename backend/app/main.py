@@ -1,3 +1,4 @@
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,8 +21,20 @@ def _embedded_worker_enabled() -> bool:
     return settings.ai_job_worker_enabled and value in {"1", "true", "yes", "on"}
 
 
+def configure_application_logging() -> None:
+    """Emit app INFO events in embedded-worker mode without logging third-party HTTP traffic."""
+    app_logger = logging.getLogger("app")
+    app_logger.setLevel(logging.INFO)
+    if not app_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+        app_logger.addHandler(handler)
+    app_logger.propagate = False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_application_logging()
     worker: AIJobWorker | None = None
     if _embedded_worker_enabled():
         # Keep worker-only imports out of the web process when Render runs the
