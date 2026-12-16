@@ -692,7 +692,9 @@ class MatchingEngine:
             )
         documented = {getattr(doc, "certification_id", None) for doc in profile.documents}
 
-        def credential_priority(pair: tuple[PersonCertification, float]) -> tuple[bool, bool, float]:
+        def credential_priority(
+            pair: tuple[PersonCertification, float],
+        ) -> tuple[bool, bool, float]:
             credential, score = pair
             current = not credential.expiry_date or not partial_date_is_expired(
                 credential.expiry_date
