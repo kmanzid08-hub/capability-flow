@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from time import monotonic
-from typing import Any
 
 import httpx
 
@@ -19,7 +18,7 @@ TRANSIENT_STATUS = {408, 425, 429, 500, 502, 503, 504}
 
 async def wait_for_embedding_service(
     url: str, model: str, *, budget_seconds: float = 120.0,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     started = monotonic()
     attempts = 0
     state = "unavailable"
