@@ -258,7 +258,10 @@ def documentary_proof_subject(source_excerpt: str | None) -> str | None:
         return None
     link = links[0]
     suffix = quote[link.end():]
-    if not re.search(r"\b(?:certificates?|reference letters?)\b", suffix, re.I):
+    certificate = r"\b(?:certificates?|reference letters?)\b"
+    if len(re.findall(certificate, quote, re.I)) != 1 or not re.search(
+        certificate, suffix, re.I,
+    ):
         return None
     prefix = quote[:link.start()].strip(" ,;")
     clauses = list(re.finditer(r"\bexperience\s+(?:of|in|with)\s+", prefix, re.I))
