@@ -13,7 +13,7 @@ from time import monotonic
 import httpx
 
 logger = logging.getLogger(__name__)
-TRANSIENT_STATUS = {408, 425, 429, 500, 502, 503, 504}
+TRANSIENT_STATUS = {404, 408, 425, 429, 500, 502, 503, 504}
 
 
 async def wait_for_embedding_service(
@@ -63,7 +63,7 @@ def permanent_query_failure(exc: Exception) -> bool:
     """A transient query failure must not disable semantic retrieval for later roles."""
     return (
         isinstance(exc, httpx.HTTPStatusError)
-        and exc.response.status_code in {401, 403, 404}
+        and exc.response.status_code in {401, 403}
     ) or (
         isinstance(exc, ValueError) and "model mismatch" in str(exc).lower()
     )
