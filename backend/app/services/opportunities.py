@@ -1031,6 +1031,19 @@ class OpportunityService:
                 job_attempt, elapsed_seconds,
                 extraction_seconds, reused_extraction is not None, analysis.readiness_score,
             )
+            diagnostics = analysis.analysis_diagnostics or {}
+            final_readiness = diagnostics.get("readiness")
+            if isinstance(final_readiness, dict):
+                logger.info(
+                    "Opportunity qualification summary: analysis=%s required_slots=%s "
+                    "filled_slots=%s verified_slots=%s mandatory_team=%s verified_team=%s "
+                    "role_fit=%s",
+                    analysis.id, final_readiness.get("required_slots"),
+                    final_readiness.get("filled_slots"), final_readiness.get("verified_slots"),
+                    final_readiness.get("mandatory_team_conditions"),
+                    final_readiness.get("verified_team_conditions"),
+                    final_readiness.get("best_team_role_fit"),
+                )
             return analysis
         except Exception as exc:
             await self.session.rollback()
