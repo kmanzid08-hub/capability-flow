@@ -194,13 +194,16 @@ def meaningful_tokens(value: str | None) -> frozenset[str]:
     )
 
 
-@lru_cache(maxsize=1024)
+# Preserve first-group precedence for overlapping aliases, without scanning
+# every synonym for every new evidence clause.
+_CONCEPT_INDEX: dict[str, int] = {}
+for _index, _aliases in enumerate(_CONCEPT_GROUPS):
+    for _alias in _aliases:
+        _CONCEPT_INDEX.setdefault(normalize_text(_alias), _index)
+
+
 def _concept_group(value: str) -> int | None:
-    normalized = normalize_text(value)
-    for index, aliases in enumerate(_CONCEPT_GROUPS):
-        if any(normalize_text(alias) == normalized for alias in aliases):
-            return index
-    return None
+    return _CONCEPT_INDEX.get(normalize_text(value))
 
 
 @lru_cache(maxsize=4096)

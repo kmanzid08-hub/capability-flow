@@ -277,3 +277,87 @@ def test_independent_weight_metrics_and_unjudged_candidates() -> None:
     assert all(row["judged_recall"] == 1.0 for row in rows)
     with pytest.raises(ValueError, match="different analysis"):
         evaluate(export, {**labels, "analysis_id": "wrong"})
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_matching_degree_with_its_own_proof_wins(reverse: bool) -> None:
+    degrees = [
+        SimpleNamespace(
+            id=uuid.uuid4(), degree_level=SimpleNamespace(value=level),
+            field_of_study="Economics", degree_name="Economics",
+        ) for level in ("doctorate", "master")
+    ]
+    proof = certificate(1)
+    proof.education_id = degrees[1].id
+    req = requirement(
+        RequirementType.EDUCATION, "Economics", minimum_degree_level="master",
+        normalized_value="Economics", evidence_required=True,
+    )
+    profile = person(education=degrees[::-1] if reverse else degrees, documents=[proof])
+    result = engine().evaluate_requirement(profile, req)
+    assert result.status == MatchStatus.MATCHED
+    assert result.evidence[-1].source == "document"
+    proof.education_id = uuid.uuid4()
+    assert engine().evaluate_requirement(profile, req).status == MatchStatus.UNVERIFIED
+
+
+def test_expired_certificate_cannot_hide_renewal_or_share_its_proof() -> None:
+    req = requirement(
+        RequirementType.CERTIFICATION, "CPA", normalized_value="CPA", evidence_required=True,
+    )
+    proof = certificate(2)
+    profile = person(documents=[proof])
+    old, new = uuid.uuid4(), uuid.uuid4()
+    profile.certifications.extend([
+        SimpleNamespace(id=old, name="CPA", issuer="A", expiry_date="2019-01-01"),
+        SimpleNamespace(id=new, name="CPA", issuer="B", expiry_date="2099-01-01"),
+    ])
+    proof.certification_id = old
+    assert engine().evaluate_requirement(profile, req).status == MatchStatus.UNVERIFIED
+    proof.certification_id = new
+    assert engine().evaluate_requirement(profile, req).status == MatchStatus.MATCHED
+    profile.certifications.pop()
+    assert engine().evaluate_requirement(profile, req).status == MatchStatus.PARTIAL
+
+
+@pytest.mark.asyncio
+async def test_shadow_probe_never_holds_up_a_role() -> None:
+    from app.services.embedding_readiness import shadow_query_ready
+
+    report: dict[str, object] = {}
+    ready = asyncio.Event()
+
+    async def probe() -> dict[str, object]:
+        await ready.wait()
+        return {"status": "ready"}
+
+    task = asyncio.create_task(probe())
+    assert not shadow_query_ready(task, report)
+    assert not task.cancelled()
+    ready.set()
+    await task
+    assert shadow_query_ready(task, report)
+    assert report["embedding_readiness"] == {"status": "ready"}
+
+
+@pytest.mark.asyncio
+async def test_sections_share_discovery_but_not_answers() -> None:
+    from app.services.ai_fallback import FallbackAI
+
+    fallback = FallbackAI(MagicMock(groq_api_key="test", groq_model="openai/gpt-oss-120b"))
+    client = MagicMock()
+    client.models.list = AsyncMock(
+        return_value=SimpleNamespace(data=[SimpleNamespace(id="openai/gpt-oss-120b")])
+    )
+    generate = AsyncMock(return_value={})
+    with (
+        patch("app.services.ai_fallback.AsyncOpenAI", return_value=client),
+        patch.object(fallback, "_groq_structured_with_retry", generate),
+    ):
+        for section in ("one", "two"):
+            await fallback._generate_groq(
+                system_prompt="test", user_prompt=section, schema={}, max_tokens=12,
+                mode="opportunity",
+            )
+    assert generate.await_count == 2
+    assert client.models.list.await_count == 1

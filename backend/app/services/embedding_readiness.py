@@ -67,3 +67,20 @@ def permanent_query_failure(exc: Exception) -> bool:
     ) or (
         isinstance(exc, ValueError) and "model mismatch" in str(exc).lower()
     )
+
+
+def shadow_query_ready(
+    task: asyncio.Task[dict[str, object]] | None, report: dict[str, object],
+) -> bool:
+    """Never block deterministic matching on an optional cold shadow service."""
+    if task is None:
+        return True
+    if not task.done():
+        report["embedding_readiness"] = {"status": "warming"}
+        return False
+    if task.cancelled() or task.exception() is not None:
+        report["embedding_readiness"] = {"status": "unavailable"}
+        return False
+    result = task.result()
+    report["embedding_readiness"] = result
+    return result.get("status") == "ready"

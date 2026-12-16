@@ -57,7 +57,11 @@ from app.services.consultant_retrieval import (
     shortlist_metrics,
     summarize_shadow_recall,
 )
-from app.services.embedding_readiness import permanent_query_failure, wait_for_embedding_service
+from app.services.embedding_readiness import (
+    permanent_query_failure,
+    shadow_query_ready,
+    wait_for_embedding_service,
+)
 from app.services.explicit_staffing import reconcile_explicit_staffing
 from app.services.matching import CandidateEvaluation, MatchingEngine, PersonProfile
 from app.services.opportunity_metadata import suggest_metadata
@@ -1278,13 +1282,17 @@ class OpportunityService:
         await self.session.commit()
         role_sets: list[RoleCandidateSet] = []
         role_candidate_counts: list[dict[str, object]] = []
-        best_unverified_by_role: dict[uuid.UUID, bool] = {}
+        best_match_by_role: dict[uuid.UUID, CandidateMatch] = {}
         best_evaluation_by_role: dict[uuid.UUID, CandidateEvaluation] = {}
         requirements_by_role: dict[uuid.UUID, list[OpportunityRequirement]] = {}
         persisted_by_assignment: dict[tuple[object, uuid.UUID], CandidateMatch] = {}
-        candidate_limit = self.settings.opportunity_max_candidates_per_role
+        # With N slots, at most N-1 higher-ranked people can be occupied
+        # elsewhere. Keep at least N choices to preserve feasible coverage.
+        candidate_limit = max(
+            self.settings.opportunity_max_candidates_per_role,
+            sum(role.quantity for role in roles),
+        )
         prune_threshold = max(candidate_limit * 2, candidate_limit + 1)
-        readiness_reported = False
         consecutive_query_failures = 0
 
         for role in roles:
@@ -1372,13 +1380,10 @@ class OpportunityService:
                             rag_session, self.organization_id
                         )
                         embedding = None
-                        if embedding_readiness is not None and not readiness_reported:
-                            readiness_reported = True
-                            readiness = await embedding_readiness
-                            rag_report["embedding_readiness"] = readiness
-                            if readiness.get("status") in {"model_mismatch", "rejected"}:
-                                embedding_key = None
-                        if embedding_key and consecutive_query_failures < 2:
+                        if (
+                            embedding_key and consecutive_query_failures < 2
+                            and shadow_query_ready(embedding_readiness, rag_report)
+                        ):
                             try:
                                 embedding = await asyncio.wait_for(
                                     retriever.embed_query(
@@ -1572,7 +1577,7 @@ class OpportunityService:
             self.session.add_all(requirement_rows)
             if persisted:
                 best_evaluation_by_role[role.id] = persisted[0][1]
-                best_unverified_by_role[role.id] = persisted[0][1].mandatory_unverified
+                best_match_by_role[role.id] = persisted[0][0]
             role_sets.append(
                 RoleCandidateSet(
                     role.id,
@@ -1711,12 +1716,17 @@ class OpportunityService:
                 not a.candidate.mandatory_unverified for a in primary[0].assignments
             )
             best_filled = len(primary[0].assignments)
+            # Preserve verified-first ranking. Also expose the best wider
+            # staffing plan when it requires additional proof.
+            widest = max(assessed_options, key=lambda row: len(row[0].assignments))
             assessed_options = [
                 item for item in assessed_options
                 if len(item[0].assignments) == best_filled
                 and sum(not a.candidate.mandatory_unverified
                         for a in item[0].assignments) == best_verified
             ]
+            if len(widest[0].assignments) > best_filled:
+                assessed_options.insert(1, widest)
         # Prefer genuinely different alternatives instead of three near-identical teams.
         # A useful alternative should change at least two role assignments when the search
         # space permits it; if not, fill the remaining slots with the next best options.
@@ -1745,7 +1755,7 @@ class OpportunityService:
 
         for candidate in assessed_options:
             signature = option_signature(candidate)
-            if not diversified:
+            if not diversified or len(signature) > len(diversified[0][0].assignments):
                 diversified.append(candidate)
             else:
                 sufficiently_different = all(
@@ -1848,8 +1858,7 @@ class OpportunityService:
                 )
 
         for role in roles:
-            matches = await self.repo.candidate_matches(role.id)
-            best: CandidateMatch | None = matches[0] if matches else None
+            best = best_match_by_role.get(role.id)
             best_evaluation = best_evaluation_by_role.get(role.id)
             role_requirements = requirements_by_role.get(role.id, [])
             if not role_requirements:
@@ -1869,6 +1878,18 @@ class OpportunityService:
                     elif gap_result.status == MatchStatus.UNVERIFIED:
                         verification_labels.append(requirement.label)
 
+            selected = [
+                member.candidate for member in assessed_options[0][0].assignments
+                if member.role_id == role.id
+            ] if assessed_options else []
+            eligible_count = sum(key[0] == role.id for key in persisted_by_assignment)
+            logger.info(
+                "Staffing audit: analysis=%s role=%s required=%s eligible=%s filled=%s "
+                "verified=%s top_failed=%s top_unverified=%s",
+                analysis.id, role.id, role.quantity, eligible_count, len(selected),
+                sum(not member.mandatory_unverified for member in selected),
+                len(failed_labels), len(verification_labels),
+            )
             if best is None or best.mandatory_failed:
                 detail = (
                     "; ".join(failed_labels[:3])
@@ -1891,7 +1912,7 @@ class OpportunityService:
                         ),
                     )
                 )
-            elif best_unverified_by_role.get(role.id, False):
+            elif best_evaluation is not None and best_evaluation.mandatory_unverified:
                 detail = "; ".join(verification_labels[:3]) or "Mandatory evidence needs review."
                 self.repo.add(
                     CapabilityGap(
