@@ -210,11 +210,10 @@ async def test_wrong_model_and_deadline_fail_closed() -> None:
             "status"
         ] == "model_mismatch"
     context, client = _mock_health([])
-    client.get.side_effect = lambda *args, **kwargs: asyncio.sleep(30)
-    # A server returning a transient response then not becoming ready is bounded.
-    client.get.side_effect = None
+    # A server that never becomes ready is bounded.
     async def never_ready(*args, **kwargs):
         await asyncio.sleep(30)
+
     client.get.side_effect = never_ready
     with patch("app.services.embedding_readiness.httpx.AsyncClient", return_value=context):
         report = await wait_for_embedding_service(
