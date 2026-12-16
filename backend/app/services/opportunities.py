@@ -1006,12 +1006,11 @@ class OpportunityService:
             queued_at = job_queued_at or analysis.started_at or analysis.completed_at
             if queued_at.tzinfo is None:
                 queued_at = queued_at.replace(tzinfo=UTC)
+            elapsed_seconds = (analysis.completed_at - queued_at).total_seconds()
             performance = (analysis.analysis_diagnostics or {}).get("performance")
             self._save_diagnostic(analysis, "performance", {
                 **(performance if isinstance(performance, dict) else {}),
-                "total_elapsed_seconds": round(
-                    (analysis.completed_at - queued_at).total_seconds(), 3,
-                ),
+                "total_elapsed_seconds": round(elapsed_seconds, 3),
                 "extraction_seconds": extraction_seconds,
                 "attempts": job_attempt,
                 "extraction_reused": reused_extraction is not None,
@@ -1029,7 +1028,7 @@ class OpportunityService:
                 "status=%s attempt=%s elapsed_seconds=%.3f extraction_seconds=%.3f "
                 "extraction_reused=%s readiness=%s",
                 opportunity_id, analysis.id, analysis.version, analysis.status.value,
-                job_attempt, (analysis.completed_at - queued_at).total_seconds(),
+                job_attempt, elapsed_seconds,
                 extraction_seconds, reused_extraction is not None, analysis.readiness_score,
             )
             return analysis
