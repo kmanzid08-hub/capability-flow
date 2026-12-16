@@ -556,9 +556,12 @@ class MatchingEngine:
                     near_matches.append((item, strength))
 
         if field_matches:
+            # A higher or earlier degree must not hide a qualifying documented one.
+            documented = {getattr(doc, "education_id", None) for doc in profile.documents}
             item, strength = max(
                 field_matches,
                 key=lambda pair: (
+                    pair[1] >= 0.88 and (not req.evidence_required or pair[0].id in documented),
                     pair[1],
                     DEGREE_RANK.get(pair[0].degree_level.value, 0),
                 ),
@@ -687,8 +690,25 @@ class MatchingEngine:
                 [],
                 "No certification evidence recorded; verify supporting credentials.",
             )
-        item, strength = max(matches, key=lambda pair: pair[1])
+        documented = {getattr(doc, "certification_id", None) for doc in profile.documents}
+
+        def credential_priority(pair: tuple[PersonCertification, float]) -> tuple[bool, bool, float]:
+            credential, score = pair
+            current = not credential.expiry_date or not partial_date_is_expired(
+                credential.expiry_date
+            )
+            supported = not req.evidence_required or credential.id in documented
+            return current and supported and score >= 0.88, current, score
+
+        item, strength = max(matches, key=credential_priority)
         linked_documents = [doc for doc in profile.documents if doc.certification_id == item.id]
+        if item.expiry_date and partial_date_is_expired(item.expiry_date):
+            return RequirementEvaluation(
+                MatchStatus.PARTIAL,
+                0.4,
+                [Evidence("certification", item.name, f"expired {item.expiry_date}")],
+                "Certification matches but appears expired.",
+            )
         if req.evidence_required and not linked_documents:
             return RequirementEvaluation(
                 MatchStatus.UNVERIFIED,
@@ -696,13 +716,6 @@ class MatchingEngine:
                 [Evidence("certification", item.name, item.issuer)],
                 "Certification matches, but required documentary evidence is not linked.",
                 relevant_unverified_evidence=True,
-            )
-        if item.expiry_date and partial_date_is_expired(item.expiry_date):
-            return RequirementEvaluation(
-                MatchStatus.PARTIAL,
-                0.4,
-                [Evidence("certification", item.name, f"expired {item.expiry_date}")],
-                "Certification matches but appears expired.",
             )
         evidence = [Evidence("certification", item.name, item.issuer)]
         evidence.extend(

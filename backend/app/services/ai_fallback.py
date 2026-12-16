@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import logging
+from time import monotonic
 from typing import Any
 
 from openai import AsyncOpenAI
@@ -33,6 +34,7 @@ class FallbackAI:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self._groq_catalog: tuple[float, set[str]] | None = None
         self.provider_health = get_provider_health()
         logger.info(
             "AI fallback configuration: groq=%s openrouter=%s openai=%s",
@@ -604,8 +606,15 @@ class FallbackAI:
             candidates = list(dict.fromkeys((configured, *self.GROQ_MODELS)))
 
         try:
-            models = await client.models.list()
-            available = {item.id for item in models.data}
+            # Reuse only successful discovery on this client across tender sections.
+            catalog = self._groq_catalog
+            if catalog is None or monotonic() >= catalog[0]:
+                models = await client.models.list()
+                available = {item.id for item in models.data}
+                if available:
+                    self._groq_catalog = (monotonic() + 180.0, available)
+            else:
+                available = catalog[1]
             usable = [model for model in candidates if model in available]
             if usable:
                 candidates = usable
