@@ -54,6 +54,16 @@ _STOPWORDS = {
 # genuine domain synonyms; broad parent disciplines (for example plain "economics") are
 # intentionally excluded from more specific groups such as agricultural economics.
 _CONCEPT_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("environmental and social impact assessment", "esia",
+      "environmental & social impact assessment"),
+    ("environmental and social management plan", "esmp", "environmental & social management plan"),
+    ("environmental and social safeguards", "environmental & social safeguards", "e&s safeguards"),
+    ("regulatory compliance", "compliance with regulatory requirements"),
+    ("net present value", "npv"),
+    ("internal rate of return", "irr"),
+    ("cost benefit analysis", "benefit cost analysis"),
+    ("financial modelling", "financial modeling"),
+    ("feasibility study", "feasibility studies"),
     (
         "agricultural economics",
         "agriculture economics",
