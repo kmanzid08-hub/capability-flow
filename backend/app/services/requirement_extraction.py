@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import re
@@ -198,7 +199,7 @@ class GeminiRequirementExtractor:
         on_chunk_completed: Callable[[int, list[ExtractedOpportunity]], Awaitable[None]]
         | None = None,
     ) -> ExtractedOpportunity:
-        """Resume validated chunks and save each completed chunk before the next.
+        """Resume validated chunks and checkpoint in source order.
 
         Never treat incomplete provider output as evidence. Each checkpoint is
         a fully Pydantic-validated set of results for one original source
@@ -213,22 +214,32 @@ class GeminiRequirementExtractor:
             index: parts for index, parts in (completed_chunks or {}).items()
             if 1 <= index <= len(chunks) and parts
         }
-        for index, chunk in enumerate(chunks, start=1):
-            if index in valid_cached:
-                logger.info(
-                    "Reusing validated opportunity chunk checkpoint: chunk=%s/%s",
-                    index, len(chunks),
-                )
-                results.extend(valid_cached[index])
-                continue
-            parts = await self._extract_with_adaptive_split(
-                chunk, chunk_index=index, chunk_count=len(chunks),
-            )
-            # This async callback commits verified progress before beginning
-            # another provider request. Do not advance on failed chunks.
-            if on_chunk_completed is not None:
-                await on_chunk_completed(index, parts)
-            results.extend(parts)
+
+        # Overlap at most two Gemini requests. Keep fallback-only quotas serial,
+        # and never share the database session across checkpoint writers.
+        width = 2 if getattr(getattr(self, "app_settings", None), "gemini_api_key", None) else 1
+        missing = [i for i in range(1, len(chunks) + 1) if i not in valid_cached]
+        for offset in range(0, len(missing), width):
+            batch = missing[offset:offset + width]
+            tasks = [
+                asyncio.create_task(self._extract_with_adaptive_split(
+                    chunks[i - 1], chunk_index=i, chunk_count=len(chunks),
+                ))
+                for i in batch
+            ]
+            try:
+                for index, task in zip(batch, tasks, strict=True):
+                    parts = await task
+                    if on_chunk_completed is not None:
+                        await on_chunk_completed(index, parts)
+                    valid_cached[index] = parts
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        for index in range(1, len(chunks) + 1):
+            results.extend(valid_cached[index])
         return self._merge_results(results)
 
     async def _extract_with_adaptive_split(
@@ -344,7 +355,9 @@ class GeminiRequirementExtractor:
                     parts=[types.Part.from_text(text=user_prompt)],
                 )
                 try:
-                    async with genai.Client(api_key=self.app_settings.gemini_api_key).aio as client:
+                    key = self.app_settings.gemini_api_key
+                    limit = 90 if self.fallback_ai.configured else None
+                    async with asyncio.timeout(limit), genai.Client(api_key=key).aio as client:
                         response = await client.models.generate_content(
                             model=self.app_settings.ai_model,
                             contents=request_content,
@@ -353,7 +366,7 @@ class GeminiRequirementExtractor:
                                 response_mime_type="application/json",
                                 response_json_schema=schema,
                                 max_output_tokens=8192,
-                                temperature=0.1,
+                                temperature=0.0,
                             ),
                         )
                     payload = (response.text or "").strip()
