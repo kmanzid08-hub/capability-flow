@@ -102,6 +102,39 @@ from app.services.team_optimizer import (
 logger = logging.getLogger(__name__)
 
 
+def staffing_terms(data: dict[str, object]) -> dict[str, list[str]]:
+    """Compare qualification terms independently of provider order and prose."""
+    terms: dict[str, list[str]] = {}
+
+    def collect(scope: str, items: object) -> None:
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict) or item.get("importance") != "mandatory":
+                continue
+            fields = [
+                item.get(k) for k in (
+                    "requirement_type", "minimum_count", "minimum_years",
+                    "minimum_degree_level", "operator", "evidence_required",
+                )
+            ]
+            values = sorted(str(v).casefold() for v in item.get("values") or [])
+            target = item.get("normalized_value") or ("" if values else item.get("label"))
+            terms.setdefault(scope, []).append(str((fields, target, values)).casefold())
+
+    collect("Team", data.get("team_requirements"))
+    roles = data.get("roles")
+    if isinstance(roles, list):
+        for role in roles:
+            if isinstance(role, dict):
+                title = str(role.get("title")).strip().casefold()
+                terms.setdefault(title, []).append(str((
+                    role.get("quantity"), role.get("is_mandatory"),
+                )))
+                collect(title, role.get("requirements"))
+    return {scope: sorted(entries) for scope, entries in terms.items()}
+
+
 @dataclass(frozen=True)
 class TeamConstraintAssessment:
     fully_satisfied: bool
@@ -952,12 +985,31 @@ class OpportunityService:
                 extracted, source_text,
             )
             source_review = review_source_requirements(extracted, source_text, merged_roles)
+            changed_scopes: list[str] = []
+            if (
+                reused_extraction is None and previous is not None
+                and previous.source_snapshot == source_text
+                and previous.status in {AnalysisStatus.COMPLETE, AnalysisStatus.NEEDS_REVIEW}
+                and isinstance(previous.extracted_metadata, dict)
+            ):
+                before = staffing_terms(previous.extracted_metadata)
+                after = staffing_terms(extracted.model_dump(mode="json"))
+                changed_scopes = sorted(
+                    key for key in before.keys() | after.keys()
+                    if before.get(key) != after.get(key)
+                )
+                if changed_scopes:
+                    logger.warning(
+                        "Staffing terms changed on unchanged source: analysis=%s scopes=%s",
+                        analysis.id, len(changed_scopes),
+                    )
             await self._persist_extracted(
                 opportunity, analysis, extracted, resume_job_id=resume_job_id,
                 retry_checkpoint=retry_checkpoint,
             )
             extraction_seconds = round(perf_counter() - extraction_started, 3)
             self._save_diagnostic(analysis, "source", {
+                "changed_scopes": changed_scopes,
                 **source_review.as_json(), "preferred_corrected": preferred_corrected,
                 "duplicate_requirements_removed": duplicates_removed,
             })
@@ -1006,6 +1058,16 @@ class OpportunityService:
                     + ". Full team recommendations and readiness remain unverified."
                 )
                 analysis.readiness_score = None
+            if changed_scopes:
+                analysis.status = AnalysisStatus.NEEDS_REVIEW
+                analysis.error_message = (
+                    "Staffing requirements changed on unchanged source. Check "
+                    + ", ".join(changed_scopes)[:300]
+                    + " against the original. Use Refresh matching to keep requirements fixed. "
+                    + (analysis.error_message or "")
+                )
+                analysis.readiness_score = None
+                partial_review = True
             analysis.completed_at = datetime.now(UTC)
             queued_at = job_queued_at or analysis.started_at or analysis.completed_at
             if queued_at.tzinfo is None:
@@ -1539,8 +1601,9 @@ class OpportunityService:
                     explanation=(
                         "No positive role evidence; not eligible for a staffing slot."
                         if staffing_class(evaluation) == "unsupported"
-                        else "Partial candidate; mandatory qualifications or domain evidence "
-                        "are not established."
+                        else "Mandatory criterion failed. Review the individual requirement."
+                        if evaluation.mandatory_failed
+                        else "No supporting evidence recognised for the mandatory domain."
                         if staffing_class(evaluation) == "partial"
                         else "Potential candidate; mandatory evidence needs verification."
                         if evaluation.mandatory_unverified

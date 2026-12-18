@@ -95,7 +95,7 @@ def role_fingerprint(
     title: str, requirements: Sequence[OpportunityRequirement], candidate_limit: int,
 ) -> str:
     return _digest([
-        CHECKPOINT_VERSION, "credential-selection-v2", title, candidate_limit,
+        CHECKPOINT_VERSION, "domain-equivalents-v3", title, candidate_limit,
         sorted(requirement_fingerprint(req) for req in requirements),
     ])
 
