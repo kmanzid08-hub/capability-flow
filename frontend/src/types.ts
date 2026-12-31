@@ -13,6 +13,7 @@ export type CurrentUser = {
 };
 
 export type Person = {
+  matched_experience_days?: number;
   id: string;
   organization_id: string;
   first_name: string;
@@ -32,6 +33,7 @@ export type Person = {
 };
 
 export type PeoplePage = {
+  experience_days?: Record<string, number> | null;
   items: Person[];
   total: number;
   limit: number;
