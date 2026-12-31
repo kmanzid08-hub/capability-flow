@@ -10,7 +10,7 @@ export async function fetchDirectory(signal?: AbortSignal, filters = ""): Promis
   const records = new Map<string, Person>();
   let offset = 0;
   while (true) {
-    const page = await api<PeoplePage>(`/people?limit=100&offset=${offset}${filters}`, { signal });
+    const page = await api<PeoplePage>(`/people${filters ? "/search" : ""}?limit=100&offset=${offset}${filters}`, { signal });
     for (const person of page.items) records.set(person.id, person);
     offset += page.items.length;
     if (offset >= page.total) break;
