@@ -1,4 +1,5 @@
 import uuid
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 
@@ -25,6 +26,7 @@ def require_write_access(membership: ActiveMembership) -> None:
         )
 
 
+@router.get("/search/experience", response_model=PeoplePage)
 @router.get("/search", response_model=PeoplePage)
 @router.get("", response_model=PeoplePage)
 async def list_people(
@@ -34,14 +36,34 @@ async def list_people(
     offset: int = Query(default=0, ge=0),
     education: str = Query(default="", max_length=160),
     experience: str = Query(default="", max_length=160),
+    experience_kind: Literal["all", "consulting"] = "all",
+    minimum_years: int = Query(default=0, ge=0, le=50),
 ) -> PeoplePage:
     try:
-        items, total = await PersonRepository(session, membership.organization_id).list(
-            limit=limit, offset=offset, education=education, experience=experience
+        repo = PersonRepository(session, membership.organization_id)
+        durations = None
+        eligible_ids = None
+        if experience.strip() or minimum_years or experience_kind == "consulting":
+            durations = await repo.experience_days(
+                experience, consulting_only=experience_kind == "consulting",
+            )
+            eligible_ids = [
+                person_id for person_id, days in durations.items()
+                if days >= minimum_years * 365
+            ]
+        items, total = await repo.list(
+            limit=limit, offset=offset, education=education, experience=experience,
+            eligible_ids=eligible_ids,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return PeoplePage(items=items, total=total, limit=limit, offset=offset)
+    return PeoplePage(
+        items=items, total=total, limit=limit, offset=offset,
+        experience_days=(
+            {str(person.id): durations.get(person.id, 0) for person in items}
+            if durations is not None else None
+        ),
+    )
 
 
 @router.post("", response_model=PersonResponse, status_code=status.HTTP_201_CREATED)
