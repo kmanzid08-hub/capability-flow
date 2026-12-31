@@ -3,14 +3,14 @@ import type { PeoplePage, Person } from "../types";
 import { api } from "./api";
 import { qk } from "./queryKeys";
 
-/** Existing API supports offset/limit, not search. Read all pages before filtering.
+/** Apply evidence filters on the server. Read all pages before filtering.
  * Cached only in memory, once per workspace. Never silently stop at 50/100 records.
  */
-export async function fetchDirectory(signal?: AbortSignal): Promise<Person[]> {
+export async function fetchDirectory(signal?: AbortSignal, filters = ""): Promise<Person[]> {
   const records = new Map<string, Person>();
   let offset = 0;
   while (true) {
-    const page = await api<PeoplePage>(`/people?limit=100&offset=${offset}`, { signal });
+    const page = await api<PeoplePage>(`/people?limit=100&offset=${offset}${filters}`, { signal });
     for (const person of page.items) records.set(person.id, person);
     offset += page.items.length;
     if (offset >= page.total) break;
@@ -18,8 +18,12 @@ export async function fetchDirectory(signal?: AbortSignal): Promise<Person[]> {
   }
   return [...records.values()];
 }
-export function directoryOptions() {
-  return queryOptions({ queryKey: qk("people", "directory"), queryFn: ({ signal }) => fetchDirectory(signal), staleTime: 60_000 });
+export function directoryOptions(education = "", experience = "") {
+  const params = new URLSearchParams();
+  if (education.trim()) params.set("education", education.trim());
+  if (experience.trim()) params.set("experience", experience.trim());
+  const filters = params.size ? "&" + params.toString() : "";
+  return queryOptions({ queryKey: filters ? qk("people", "directory", filters) : qk("people", "directory"), queryFn: ({ signal }) => fetchDirectory(signal, filters), staleTime: 60_000 });
 }
 export function filterPeople(people: Person[], search: string, availability: string, country: string) {
   const term = search.trim().toLocaleLowerCase();
