@@ -77,3 +77,4 @@ class PeoplePage(BaseModel):
     total: int
     limit: int
     offset: int
+    experience_days: dict[str, int] | None = None
