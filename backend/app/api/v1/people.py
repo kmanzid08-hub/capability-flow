@@ -25,6 +25,7 @@ def require_write_access(membership: ActiveMembership) -> None:
         )
 
 
+@router.get("/search", response_model=PeoplePage)
 @router.get("", response_model=PeoplePage)
 async def list_people(
     membership: ActiveMembership,
