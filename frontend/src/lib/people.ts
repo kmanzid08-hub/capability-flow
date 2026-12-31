@@ -10,18 +10,20 @@ export async function fetchDirectory(signal?: AbortSignal, filters = ""): Promis
   const records = new Map<string, Person>();
   let offset = 0;
   while (true) {
-    const page = await api<PeoplePage>(`/people${filters ? "/search" : ""}?limit=100&offset=${offset}${filters}`, { signal });
-    for (const person of page.items) records.set(person.id, person);
+    const page = await api<PeoplePage>(`/people${filters ? "/search/experience" : ""}?limit=100&offset=${offset}${filters}`, { signal });
+    for (const person of page.items) records.set(person.id, { ...person, matched_experience_days: page.experience_days?.[person.id] });
     offset += page.items.length;
     if (offset >= page.total) break;
     if (page.items.length === 0) throw new Error("The directory changed while loading. Please refresh to load the remaining records.");
   }
   return [...records.values()];
 }
-export function directoryOptions(education = "", experience = "") {
+export function directoryOptions(education = "", experience = "", kind = "all", minimum = "") {
   const params = new URLSearchParams();
   if (education.trim()) params.set("education", education.trim());
   if (experience.trim()) params.set("experience", experience.trim());
+  if (kind === "consulting") params.set("experience_kind", kind);
+  if (minimum) params.set("minimum_years", minimum);
   const filters = params.size ? "&" + params.toString() : "";
   return queryOptions({ queryKey: filters ? qk("people", "directory", filters) : qk("people", "directory"), queryFn: ({ signal }) => fetchDirectory(signal, filters), staleTime: 60_000 });
 }
