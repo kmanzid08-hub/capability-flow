@@ -25,16 +25,22 @@ def require_write_access(membership: ActiveMembership) -> None:
         )
 
 
+@router.get("/search", response_model=PeoplePage)
 @router.get("", response_model=PeoplePage)
 async def list_people(
     membership: ActiveMembership,
     session: SessionDep,
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    education: str = Query(default="", max_length=160),
+    experience: str = Query(default="", max_length=160),
 ) -> PeoplePage:
-    items, total = await PersonRepository(session, membership.organization_id).list(
-        limit=limit, offset=offset
-    )
+    try:
+        items, total = await PersonRepository(session, membership.organization_id).list(
+            limit=limit, offset=offset, education=education, experience=experience
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return PeoplePage(items=items, total=total, limit=limit, offset=offset)
 
 
