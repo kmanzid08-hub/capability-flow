@@ -9,6 +9,7 @@ from app.models.person import Person
 from app.repositories.people import PersonRepository
 from app.schemas.person import PeoplePage, PersonCreate, PersonResponse, PersonUpdate
 from app.services.people import PersonService
+from app.services.profile_deduplication import deduplicate_profiles
 
 router = APIRouter(prefix="/people", tags=["people"])
 WRITE_ROLES = {
@@ -75,6 +76,24 @@ async def create_person(
 ) -> Person:
     require_write_access(membership)
     return await PersonService(session, membership.organization_id, user.id).create(data)
+
+
+@router.get("/duplicates", response_model=dict[str, int])
+async def preview_duplicates(
+    membership: ActiveMembership, session: SessionDep,
+) -> dict[str, int]:
+    if membership.role not in {MembershipRole.OWNER, MembershipRole.ADMIN}:
+        raise HTTPException(status_code=403, detail="Workspace administration required")
+    return await deduplicate_profiles(session, membership.organization_id, apply=False)
+
+
+@router.post("/duplicates", response_model=dict[str, int])
+async def merge_duplicates(
+    membership: ActiveMembership, session: SessionDep,
+) -> dict[str, int]:
+    if membership.role not in {MembershipRole.OWNER, MembershipRole.ADMIN}:
+        raise HTTPException(status_code=403, detail="Workspace administration required")
+    return await deduplicate_profiles(session, membership.organization_id, apply=True)
 
 
 @router.get("/{person_id}", response_model=PersonResponse)

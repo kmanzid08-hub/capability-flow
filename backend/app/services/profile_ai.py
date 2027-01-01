@@ -39,6 +39,7 @@ from app.services.document_text import (
     extract_text,
     is_gemini_native_document,
 )
+from app.services.profile_deduplication import exact_record
 
 logger = logging.getLogger(__name__)
 
@@ -2188,6 +2189,12 @@ class ProfileAIService:
         if suggestion.category == "education":
             payload["degree_level"] = self._normalize_degree_level(payload.get("degree_level"))
             education_data = EducationCreate.model_validate(payload)
+            existing = await exact_record(
+                self.session, PersonEducation, self.organization_id, person_id,
+                education_data.model_dump(),
+            )
+            if existing is not None:
+                return "education", existing.id
             education_entity = PersonEducation(
                 organization_id=self.organization_id,
                 person_id=person_id,
@@ -2204,6 +2211,12 @@ class ProfileAIService:
                 certification_values["verification_url"] = str(
                     certification_values["verification_url"]
                 )
+            existing = await exact_record(
+                self.session, PersonCertification, self.organization_id, person_id,
+                certification_values,
+            )
+            if existing is not None:
+                return "certification", existing.id
             certification_entity = PersonCertification(
                 organization_id=self.organization_id,
                 person_id=person_id,
@@ -2215,6 +2228,12 @@ class ProfileAIService:
 
         if suggestion.category == "employment":
             employment_data = EmploymentCreate.model_validate(payload)
+            existing = await exact_record(
+                self.session, EmploymentExperience, self.organization_id, person_id,
+                employment_data.model_dump(),
+            )
+            if existing is not None:
+                return "employment", existing.id
             employment_entity = EmploymentExperience(
                 organization_id=self.organization_id,
                 person_id=person_id,
@@ -2226,6 +2245,12 @@ class ProfileAIService:
 
         if suggestion.category == "project":
             project_data = ProjectCreate.model_validate(payload)
+            existing = await exact_record(
+                self.session, ProjectExperience, self.organization_id, person_id,
+                project_data.model_dump(),
+            )
+            if existing is not None:
+                return "project", existing.id
             project_entity = ProjectExperience(
                 organization_id=self.organization_id,
                 person_id=person_id,

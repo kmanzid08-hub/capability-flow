@@ -19,6 +19,7 @@ from app.schemas.experience import (
     ProjectCreate,
     ProjectUpdate,
 )
+from app.services.profile_deduplication import exact_record
 
 
 class ExperienceService:
@@ -96,6 +97,13 @@ class ExperienceService:
 
         values = data.model_dump()
 
+        existing = await exact_record(
+            self.session, EmploymentExperience, self.organization_id, person_id, values,
+        )
+        if existing is not None:
+            await self.session.commit()
+            await self.session.refresh(existing)
+            return existing
         experience = EmploymentExperience(
             **values,
             organization_id=self.organization_id,
@@ -195,6 +203,13 @@ class ExperienceService:
     ) -> ProjectExperience:
         await self.ensure_person(person_id)
 
+        existing = await exact_record(
+            self.session, ProjectExperience, self.organization_id, person_id, data.model_dump(),
+        )
+        if existing is not None:
+            await self.session.commit()
+            await self.session.refresh(existing)
+            return existing
         project = ProjectExperience(
             **data.model_dump(),
             organization_id=self.organization_id,
