@@ -1173,7 +1173,9 @@ class MatchingEngine:
 
         dedup: dict[str, tuple[TextEvidence, float]] = {}
         for record, strength in pairs:
-            # The same assignment can be imported with different date precision.\n            # Repeated titles require distinct proof before increasing project counts.\n            key = normalize(record.label)
+            # The same assignment can be imported with different date precision.
+            # Repeated titles require distinct proof before increasing project counts.
+            key = normalize(record.label)
             if key not in dedup or strength > dedup[key][1]:
                 dedup[key] = (record, strength)
         matches = sorted(dedup.values(), key=lambda pair: pair[1], reverse=True)
