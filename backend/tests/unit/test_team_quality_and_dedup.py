@@ -63,3 +63,53 @@ async def test_exact_creation_lookup_scoped() -> None:
     ) is existing
     query = session.scalar.call_args.args[0].compile()
     assert {"MSc", org, person} <= set(query.params.values())
+
+
+async def test_merge_keeps_distinct_source_links_and_acceptance_history() -> None:
+    from app.models.capability import PersonSkill
+    from app.services.profile_deduplication import IGNORED, deduplicate_profiles
+
+    org, person = uuid.uuid4(), uuid.uuid4()
+    values = {
+        column.name: None
+        for column in PersonSkill.__table__.columns if column.name not in IGNORED
+    }
+    first = SimpleNamespace(id=uuid.uuid4(), person_id=person, **values)
+    second = SimpleNamespace(id=uuid.uuid4(), person_id=person, **values)
+    doc_a, doc_b = uuid.uuid4(), uuid.uuid4()
+    original = SimpleNamespace(entity_id=first.id, document_id=doc_a)
+    repeated = SimpleNamespace(entity_id=second.id, document_id=doc_a)
+    new_source = SimpleNamespace(entity_id=second.id, document_id=doc_b)
+    session = AsyncMock()
+    session.scalars.side_effect = [
+        [person], [first, second], [original, repeated, new_source], [], [], [], [],
+    ]
+    report = await deduplicate_profiles(session, org, apply=True)
+    assert report["skill"] == 1
+    assert new_source.entity_id == first.id
+    assert original.entity_id == first.id
+    assert session.delete.await_count == 2
+    session.delete.assert_any_await(second)
+    session.delete.assert_any_await(repeated)
+    session.commit.assert_awaited_once()
+    query = session.execute.call_args.args[0].compile()
+    assert first.id in query.params.values()
+
+
+async def test_preview_is_read_only() -> None:
+    from app.models.capability import PersonSkill
+    from app.services.profile_deduplication import IGNORED, deduplicate_profiles
+
+    person = uuid.uuid4()
+    values = {
+        column.name: None
+        for column in PersonSkill.__table__.columns if column.name not in IGNORED
+    }
+    first = SimpleNamespace(id=uuid.uuid4(), person_id=person, **values)
+    second = SimpleNamespace(id=uuid.uuid4(), person_id=person, **values)
+    session = AsyncMock()
+    session.scalars.side_effect = [[person], [first, second], [], [], [], []]
+    report = await deduplicate_profiles(session, uuid.uuid4(), apply=False)
+    assert report["skill"] == 1
+    session.delete.assert_not_awaited()
+    session.commit.assert_not_awaited()
