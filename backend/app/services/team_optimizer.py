@@ -123,6 +123,105 @@ def credible_role_sets(role_sets: list[RoleCandidateSet]) -> list[RoleCandidateS
     ]
 
 
+def optimal_assignment(
+    role_sets: list[RoleCandidateSet],
+    *,
+    blocked: frozenset[tuple[object, object]] = frozenset(),
+    coverage_first: bool = False,
+) -> list[TeamAssignment]:
+    """Exact maximum-weight assignment over all retained eligible candidates.
+
+    Dummy columns represent vacancies. Each person has one column, even if
+    their CV fits several roles. Integer weights encode lexicographic goals.
+    """
+    slots = [role for role in role_sets for _ in range(role.quantity)]
+    if not slots:
+        return []
+    n = len(slots)
+    people = sorted(
+        {c.person.id for role in role_sets for c in role.candidates}, key=str,
+    )
+    m = len(people) + n
+    # Sum of all possible quality scores fits below one coverage point.
+    unit = (n + 1) * 110_000
+    priority = (n + 1) * unit
+    weights: list[list[int]] = []
+    candidates: list[dict[object, CandidateEvaluation]] = []
+    for role in slots:
+        by_person: dict[object, CandidateEvaluation] = {}
+        for c in role.candidates:
+            if (role.role_id, c.person.id) in blocked:
+                continue
+            old = by_person.get(c.person.id)
+            if old is None or (
+                not c.mandatory_unverified, evidence_rank_score(c), c.score,
+            ) > (
+                not old.mandatory_unverified, evidence_rank_score(old), old.score,
+            ):
+                by_person[c.person.id] = c
+        candidates.append(by_person)
+        row = []
+        for pid in people:
+            candidate = by_person.get(pid)
+            if candidate is None:
+                row.append(-priority * n)
+                continue
+            quality = round(evidence_rank_score(candidate) * 1000)
+            verified = int(not candidate.mandatory_unverified)
+            row.append(
+                priority + unit * verified + quality if coverage_first
+                else priority * verified + unit + quality
+            )
+        weights.append(row + [0] * n)
+
+    # Rectangular Hungarian algorithm, O(slots^2 * candidate columns).
+    u = [0] * (n + 1)
+    v = [0] * (m + 1)
+    owner = [0] * (m + 1)
+    previous = [0] * (m + 1)
+    infinity = 10**30
+    for i in range(1, n + 1):
+        owner[0] = i
+        j0 = 0
+        minimum = [infinity] * (m + 1)
+        used = [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0 = owner[j0]
+            delta = infinity
+            j1 = 0
+            for j in range(1, m + 1):
+                if used[j]:
+                    continue
+                cost = -weights[i0 - 1][j - 1] - u[i0] - v[j]
+                if cost < minimum[j]:
+                    minimum[j] = cost
+                    previous[j] = j0
+                if minimum[j] < delta:
+                    delta, j1 = minimum[j], j
+            for j in range(m + 1):
+                if used[j]:
+                    u[owner[j]] += delta
+                    v[j] -= delta
+                else:
+                    minimum[j] -= delta
+            j0 = j1
+            if owner[j0] == 0:
+                break
+        while j0:
+            j1 = previous[j0]
+            owner[j0] = owner[j1]
+            j0 = j1
+    result: list[tuple[int, TeamAssignment]] = []
+    for j, pid in enumerate(people, 1):
+        if owner[j] and pid in candidates[owner[j] - 1]:
+            role = slots[owner[j] - 1]
+            result.append((owner[j], TeamAssignment(
+                role.role_id, role.role_title, candidates[owner[j] - 1][pid],
+            )))
+    return [assignment for _, assignment in sorted(result, key=lambda pair: pair[0])]
+
+
 class TeamOptimizer:
     """Bounded beam search for globally coherent team composition.
 
@@ -268,10 +367,19 @@ class TeamOptimizer:
             )
 
         # Exact cardinality witnesses protect against beam depth truncation.
+        best = optimal_assignment(eligible)
         witnesses = [
+            best,
+            optimal_assignment(eligible, coverage_first=True),
             distinct_assignments(eligible, verified_only=True),
             distinct_assignments(eligible),
         ]
+        # Re-optimize after excluding a selected role/person pair. This gives
+        # high-quality genuinely different alternatives even outside beam depth.
+        for assignment in best[:8]:
+            witnesses.append(optimal_assignment(eligible, blocked=frozenset({
+                (assignment.role_id, assignment.candidate.person.id),
+            })))
         for witness in witnesses:
             beam.append((
                 witness,
