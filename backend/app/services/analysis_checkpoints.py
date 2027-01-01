@@ -32,7 +32,7 @@ from app.services.matching import (
     RequirementEvaluation,
 )
 
-CHECKPOINT_VERSION = 2
+CHECKPOINT_VERSION = 3
 
 
 def _digest(value: object) -> str:
