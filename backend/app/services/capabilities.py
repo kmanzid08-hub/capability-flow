@@ -23,6 +23,7 @@ from app.schemas.capability import (
     SkillCreate,
     SkillUpdate,
 )
+from app.services.profile_deduplication import exact_record
 
 
 class CapabilityService:
@@ -188,6 +189,13 @@ class CapabilityService:
     ) -> PersonEducation:
         await self.ensure_person(person_id)
 
+        existing = await exact_record(
+            self.session, PersonEducation, self.organization_id, person_id, data.model_dump(),
+        )
+        if existing is not None:
+            await self.session.commit()
+            await self.session.refresh(existing)
+            return existing
         education = PersonEducation(
             **data.model_dump(),
             organization_id=self.organization_id,
@@ -294,6 +302,13 @@ class CapabilityService:
         if values["verification_url"] is not None:
             values["verification_url"] = str(values["verification_url"])
 
+        existing = await exact_record(
+            self.session, PersonCertification, self.organization_id, person_id, values,
+        )
+        if existing is not None:
+            await self.session.commit()
+            await self.session.refresh(existing)
+            return existing
         certification = PersonCertification(
             **values,
             organization_id=self.organization_id,
