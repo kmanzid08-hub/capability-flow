@@ -204,7 +204,7 @@ class ExperienceService:
         await self.ensure_person(person_id)
 
         existing = await exact_record(
-            self.session, ProjectExperience, self.organization_id, person_id, values,
+            self.session, ProjectExperience, self.organization_id, person_id, data.model_dump(),
         )
         if existing is not None:
             await self.session.commit()
