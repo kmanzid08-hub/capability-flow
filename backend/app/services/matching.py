@@ -167,32 +167,50 @@ class MatchingEngine:
         person_ids = [person.id for person in people]
         skills = list(
             await self.session.scalars(
-                select(PersonSkill).where(PersonSkill.person_id.in_(person_ids))
+                select(PersonSkill).where(
+                    PersonSkill.person_id.in_(person_ids),
+                    PersonSkill.organization_id == self.organization_id,
+                )
             )
         )
         education = list(
             await self.session.scalars(
-                select(PersonEducation).where(PersonEducation.person_id.in_(person_ids))
+                select(PersonEducation).where(
+                    PersonEducation.person_id.in_(person_ids),
+                    PersonEducation.organization_id == self.organization_id,
+                )
             )
         )
         certifications = list(
             await self.session.scalars(
-                select(PersonCertification).where(PersonCertification.person_id.in_(person_ids))
+                select(PersonCertification).where(
+                    PersonCertification.person_id.in_(person_ids),
+                    PersonCertification.organization_id == self.organization_id,
+                )
             )
         )
         employment = list(
             await self.session.scalars(
-                select(EmploymentExperience).where(EmploymentExperience.person_id.in_(person_ids))
+                select(EmploymentExperience).where(
+                    EmploymentExperience.person_id.in_(person_ids),
+                    EmploymentExperience.organization_id == self.organization_id,
+                )
             )
         )
         projects = list(
             await self.session.scalars(
-                select(ProjectExperience).where(ProjectExperience.person_id.in_(person_ids))
+                select(ProjectExperience).where(
+                    ProjectExperience.person_id.in_(person_ids),
+                    ProjectExperience.organization_id == self.organization_id,
+                )
             )
         )
         documents = list(
             await self.session.scalars(
-                select(PersonDocument).where(PersonDocument.person_id.in_(person_ids))
+                select(PersonDocument).where(
+                    PersonDocument.person_id.in_(person_ids),
+                    PersonDocument.organization_id == self.organization_id,
+                )
             )
         )
         skill_map: dict[uuid.UUID, list[PersonSkill]] = defaultdict(list)
@@ -1153,9 +1171,9 @@ class MatchingEngine:
                 relevant_unverified_evidence=True,
             )
 
-        dedup: dict[tuple[str, str | None], tuple[TextEvidence, float]] = {}
+        dedup: dict[str, tuple[TextEvidence, float]] = {}
         for record, strength in pairs:
-            key = (record.label, record.start_date)
+            # The same assignment can be imported with different date precision.\n            # Repeated titles require distinct proof before increasing project counts.\n            key = normalize(record.label)
             if key not in dedup or strength > dedup[key][1]:
                 dedup[key] = (record, strength)
         matches = sorted(dedup.values(), key=lambda pair: pair[1], reverse=True)
