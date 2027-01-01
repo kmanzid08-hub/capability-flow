@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, LayoutGrid, List, MapPin, Plus, RefreshCw, Search } from "lucide-react";
-import { useDeferredValue, useMemo, useRef } from "react";
+import { useDeferredValue, useMemo, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { StatusBadge } from "../components/StatusBadge";
 import { PageHeader } from "../components/ui";
@@ -21,7 +21,10 @@ export function PeoplePage() {
   const minimum = params.get("minimum") ?? "";
   const evidence = Boolean(education.trim() || experience.trim() || minimum || kind === "consulting");
   const query = useQuery(directoryOptions(education, experience, kind, minimum)); const queryClient = useQueryClient();
-  const { canWrite } = useWorkspace(); const searchInput = useRef<HTMLInputElement>(null);
+  const { canWrite, role } = useWorkspace(); const searchInput = useRef<HTMLInputElement>(null);
+  const [duplicates, setDuplicates] = useState<Record<string, number> | null>(null);
+  const [cleanupMessage, setCleanupMessage] = useState("");
+  const [cleaning, setCleaning] = useState(false);
   const search = params.get("q") ?? ""; const term = useDeferredValue(search);
   const availability = params.get("availability") ?? ""; const country = params.get("country") ?? "";
   const sort = params.get("sort") ?? "name"; const view = params.get("view") ?? "list";
@@ -33,7 +36,29 @@ export function PeoplePage() {
   const page = Math.min(requestedPage, Math.max(1, Math.ceil(filtered.length / pageSize)));
   const visible = filtered.slice((page - 1) * pageSize, page * pageSize);
   const prefetch = (id: string) => { void queryClient.prefetchQuery({ queryKey: qk("person", id), queryFn: ({ signal }) => api<Person>(`/people/${id}`, { signal }), staleTime: 60_000 }); };
+  const checkDuplicates = async (apply = false) => {
+    setCleaning(true); setCleanupMessage("");
+    try {
+      const result = await api<Record<string, number>>("/people/duplicates", { method: apply ? "POST" : "GET", timeoutMs: 120000 });
+      const count = Object.values(result).reduce((a, b) => a + b, 0);
+      setDuplicates(apply ? null : result);
+      setCleanupMessage(apply ? `Merged ${count} exact duplicate records. Source documents preserved.` : `${count} exact duplicate records found.`);
+      if (apply) await queryClient.invalidateQueries();
+    } catch (err) { setCleanupMessage(err instanceof Error ? err.message : "Cleanup failed"); }
+    finally { setCleaning(false); }
+  };
   return <div className="cf-page"><PageHeader eyebrow="Your talent directory" title="People" action={canWrite && <Link to="/people/new" className="cf-button cf-button-primary"><Plus size={15} />Add person</Link>}>The people and expertise behind your next project.</PageHeader>
+    {["owner", "admin"].includes(role) && <div className="cf-panel mb-4">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div><h2 className="font-medium">Duplicate records</h2><p className="text-xs text-slate-500">Check identical profile entries. All distinct records and documents are retained.</p></div>
+        <button className="cf-button" disabled={cleaning} onClick={() => void checkDuplicates()}>Check duplicates</button>
+      </div>
+      {cleanupMessage && <p className="mt-2 text-sm" role="status">{cleanupMessage}</p>}
+      {duplicates && <div className="mt-2 flex flex-wrap items-center gap-3">
+        {Object.entries(duplicates).map(([name, count]) => <span className="text-xs text-slate-600" key={name}>{name}: {count}</span>)}
+        {Object.values(duplicates).some(n => n > 0) && <button className="cf-button cf-button-primary" disabled={cleaning} onClick={() => void checkDuplicates(true)}>Merge exact duplicates</button>}
+      </div>}
+    </div>}
     <div className="cf-toolbar"><label className="cf-search"><Search size={17} /><input ref={searchInput} value={search} onChange={(e) => update("q", e.target.value)} placeholder="Search name, title, country, email..." aria-label="Search people" />{search && <button className="text-slate-400 px-1" aria-label="Clear search" onClick={() => update("q", "")}>x</button>}</label>
       <div className="flex flex-wrap items-center gap-2"><select className="cf-select" aria-label="Filter by availability" value={availability} onChange={(e) => update("availability", e.target.value)}><option value="">All availability</option><option value="available">Available</option><option value="partially_available">Partially available</option><option value="unavailable">Unavailable</option><option value="unknown">Not recorded</option></select><select className="cf-select" aria-label="Filter by country" value={country} onChange={(e) => update("country", e.target.value)}><option value="">All countries</option>{countries.map((value) => <option key={value}>{value}</option>)}</select><select className="cf-select" aria-label="Sort people" value={sort} onChange={(e) => update("sort", e.target.value)}><option value="name">Name A-Z</option><option value="updated">Recently updated</option></select><div className="cf-view-toggle"><button aria-label="List view" aria-pressed={view === "list"} onClick={() => update("view", "list", false)}><List size={16} /></button><button aria-label="Grid view" aria-pressed={view === "grid"} onClick={() => update("view", "grid", false)}><LayoutGrid size={15} /></button></div><button className="cf-icon-button" aria-label="Refresh people" onClick={() => void query.refetch()} disabled={query.isFetching}><RefreshCw size={15} className={query.isFetching ? "animate-spin" : ""} /></button></div></div>
     <div className="mb-4">
