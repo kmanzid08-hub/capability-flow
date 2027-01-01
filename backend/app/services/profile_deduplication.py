@@ -66,7 +66,7 @@ async def deduplicate_profiles(
         if apply:
             query = query.with_for_update()
         rows = list(await session.scalars(query))
-        groups: dict[tuple[object, ...], list]
+        groups: dict[tuple[object, ...], list[ProfileRecord]] = defaultdict(list)
         for row in rows:
             groups[(row.person_id, *record_key(row, fields))].append(row)
         count = 0
